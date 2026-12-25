@@ -1,3 +1,7 @@
+import {
+  INFRA_RETRY_EVENT,
+  INFRASTRUCTURE_FAILURE_CONSUMED_EVENT,
+} from "../state/infra-failures";
 import { isReviewRole, type ReviewRole } from "../state/reviews";
 import {
   ToolInputError,
@@ -20,16 +24,24 @@ interface LoopInput {
   readonly run?: string;
   readonly reason: string;
   readonly role?: ReviewRole;
+  readonly failure_kind?: "infrastructure";
 }
 
 type RoleResolution =
   | { readonly ok: true; readonly role: string }
   | { readonly ok: false; readonly message: string; readonly code: string };
 
+interface InfraOutcome {
+  readonly infraCount: number;
+  readonly workflowCount: number;
+  readonly exhausted: boolean;
+}
+
 export function createLoopTool(runtime: ToolRuntime) {
   return defineTeamTool<LoopInput>(runtime, {
     name: "team_loop",
-    description: "Increment the current phase retry counter and return remaining loops or an escalation.",
+    description:
+      "Increment the current phase retry counter and return remaining loops or an escalation. Pass failure_kind=\"infrastructure\" only for a corroborated infrastructure/auth launch failure; it uses the separate maxInfraRetries cap.",
     input: objectSchema({
       run: { type: "string", description: "Optional run id." },
       reason: { type: "string", description: "Why this retry is needed." },
@@ -38,16 +50,27 @@ export function createLoopTool(runtime: ToolRuntime) {
         enum: ["qa", "adversary"],
         description: "Optional reviewer role inside an enabled parallel review wave.",
       },
+      failure_kind: {
+        type: "string",
+        enum: ["infrastructure"],
+        description:
+          "Optional retry classification. \"infrastructure\" skips the workflow loop counter once when corroborated by a fresh infrastructure.failure event.",
+      },
     }, ["reason"]),
     execute: async (raw, context) => {
       const input = readToolInput(raw);
-      hasExplicitInputKeys(input, ["run", "reason", "role"]);
+      hasExplicitInputKeys(input, ["run", "reason", "role", "failure_kind"]);
       const runId = readOptionalString(input, "run");
       const reason = readRequiredString(input, "reason", { max: 2_000 });
       const suppliedRole = readOptionalString(input, "role");
       if (suppliedRole !== undefined && !isReviewRole(suppliedRole)) {
         throw new ToolInputError('role must be "qa" or "adversary" when provided.');
       }
+      const suppliedFailureKind = readOptionalString(input, "failure_kind");
+      if (suppliedFailureKind !== undefined && suppliedFailureKind !== "infrastructure") {
+        throw new ToolInputError('failure_kind must be "infrastructure" when provided.');
+      }
+      const infrastructureClaim = suppliedFailureKind === "infrastructure";
       const services = requireServices(runtime);
       const identity = toolIdentity(context);
       touchSession(runtime, context);
@@ -65,19 +88,137 @@ export function createLoopTool(runtime: ToolRuntime) {
       const role = resolveRole(runtime, run.phase, identity.agent, suppliedRole);
       if (!role.ok) return failure(role.message, role.code);
 
-      const count = services.runs.incrementLoop(run.id, run.phase, role.role);
       const maxLoops = runtime.config.maxLoops;
+      const maxInfraRetries = runtime.config.maxInfraRetries;
       const rolePayload = role.role ? { role: role.role } : {};
+      const identityData = {
+        session_id: identity.sessionId,
+        agent: identity.agent,
+        tool_call_id: identity.toolCallId,
+      };
+
+      if (infrastructureClaim) {
+        const infraOutcome = services.db.transaction<InfraOutcome | undefined>(() => {
+          const failureEvent = services.runs.findUnconsumedInfrastructureFailure(run.id);
+          if (!failureEvent) return undefined;
+
+          const infraCount = services.runs.countInfraRetries(run.id);
+          const workflowCount = services.runs.getLoop(run.id, run.phase, role.role);
+          const failureEventId = Number(failureEvent.id);
+          const exhausted = infraCount >= maxInfraRetries;
+
+          services.runs.addEvent({
+            runId: run.id,
+            kind: INFRASTRUCTURE_FAILURE_CONSUMED_EVENT,
+            data: {
+              failure_event_id: failureEventId,
+              phase: run.phase,
+              outcome: exhausted ? "escalated" : "retry",
+              ...rolePayload,
+            },
+          });
+
+          if (exhausted) {
+            services.runs.addEvent({
+              runId: run.id,
+              kind: "loop.exceeded",
+              data: {
+                phase: run.phase,
+                count: infraCount,
+                infra_count: infraCount,
+                max_infra_retries: maxInfraRetries,
+                max_loops: maxLoops,
+                failure_kind: "infrastructure",
+                action: "ESCALATE_TO_HUMAN",
+                reason,
+                ...rolePayload,
+                ...identityData,
+              },
+            });
+            return { infraCount, workflowCount, exhausted: true };
+          }
+
+          const nextInfraCount = infraCount + 1;
+          services.runs.addEvent({
+            runId: run.id,
+            kind: INFRA_RETRY_EVENT,
+            data: {
+              phase: run.phase,
+              count: nextInfraCount,
+              infra_count: nextInfraCount,
+              max_infra_retries: maxInfraRetries,
+              failure_kind: "infrastructure",
+              failure_event_id: failureEventId,
+              reason,
+              ...rolePayload,
+              ...identityData,
+            },
+          });
+          return { infraCount: nextInfraCount, workflowCount, exhausted: false };
+        });
+
+        if (infraOutcome) {
+          const infraRemaining = Math.max(0, maxInfraRetries - infraOutcome.infraCount);
+          const workflowRemaining = Math.max(0, maxLoops - infraOutcome.workflowCount);
+          const payload: Record<string, unknown> = {
+            run: run.id,
+            phase: run.phase,
+            loop_count: infraOutcome.workflowCount,
+            max_loops: maxLoops,
+            remaining: workflowRemaining,
+            infra_count: infraOutcome.infraCount,
+            max_infra_retries: maxInfraRetries,
+            infra_remaining: infraRemaining,
+            failure_kind: "infrastructure",
+            corroborated: true,
+            escalate: infraOutcome.exhausted,
+            ...(infraOutcome.exhausted ? { action: "ESCALATE_TO_HUMAN" } : {}),
+            ...rolePayload,
+          };
+          if (infraOutcome.exhausted) {
+            return ok(
+              payload,
+              role.role
+                ? `ESCALATE_TO_HUMAN: ${run.phase} review role ${role.role} has exhausted maxInfraRetries=${maxInfraRetries} (infra_count ${infraOutcome.infraCount}). Workflow loop counter was not incremented. Stop retrying and ask the human how to proceed.`
+                : `ESCALATE_TO_HUMAN: ${run.phase} has exhausted maxInfraRetries=${maxInfraRetries} (infra_count ${infraOutcome.infraCount}). Workflow loop counter was not incremented. Stop retrying and ask the human how to proceed.`,
+            );
+          }
+          return ok(
+            payload,
+            role.role
+              ? `Infrastructure retry ${infraOutcome.infraCount}/${maxInfraRetries} for ${run.phase} review role ${role.role}; ${infraRemaining} infrastructure retries remaining. Workflow loop ${infraOutcome.workflowCount}/${maxLoops}.`
+              : `Infrastructure retry ${infraOutcome.infraCount}/${maxInfraRetries} for ${run.phase}; ${infraRemaining} infrastructure retries remaining. Workflow loop ${infraOutcome.workflowCount}/${maxLoops}.`,
+          );
+        }
+      }
+
+      const count = services.runs.incrementLoop(run.id, run.phase, role.role);
+      const claimTrace = infrastructureClaim
+        ? { failure_kind: "infrastructure", corroborated: false }
+        : {};
       runtime.trace.event(
         "loop.incremented",
-        { phase: run.phase, count, max_loops: maxLoops, reason, ...rolePayload },
+        { phase: run.phase, count, max_loops: maxLoops, reason, ...rolePayload, ...claimTrace },
         { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: run.phase },
       );
+
+      const claimResponse = infrastructureClaim
+        ? (() => {
+            const infraCount = services.runs.countInfraRetries(run.id);
+            return {
+              failure_kind: "infrastructure",
+              corroborated: false,
+              infra_count: infraCount,
+              max_infra_retries: maxInfraRetries,
+              infra_remaining: Math.max(0, maxInfraRetries - infraCount),
+            };
+          })()
+        : {};
 
       if (count > maxLoops) {
         runtime.trace.event(
           "loop.exceeded",
-          { phase: run.phase, count, max_loops: maxLoops, action: "ESCALATE_TO_HUMAN", reason, ...rolePayload },
+          { phase: run.phase, count, max_loops: maxLoops, action: "ESCALATE_TO_HUMAN", reason, ...rolePayload, ...claimTrace },
           { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: run.phase },
         );
         return ok(
@@ -90,6 +231,7 @@ export function createLoopTool(runtime: ToolRuntime) {
             escalate: true,
             action: "ESCALATE_TO_HUMAN",
             ...rolePayload,
+            ...claimResponse,
           },
           role.role
             ? `ESCALATE_TO_HUMAN: ${run.phase} review role ${role.role} has used ${count} attempts, exceeding maxLoops=${maxLoops}. Stop retrying and ask the human how to proceed.`
@@ -106,6 +248,7 @@ export function createLoopTool(runtime: ToolRuntime) {
           remaining: Math.max(0, maxLoops - count),
           escalate: false,
           ...rolePayload,
+          ...claimResponse,
         },
         role.role
           ? `Loop ${count}/${maxLoops} for ${run.phase} review role ${role.role}; ${Math.max(0, maxLoops - count)} remaining.`

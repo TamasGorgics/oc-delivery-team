@@ -123,6 +123,17 @@ describe("session and message event ingestion", () => {
       created: TIME + 5_000,
       data: { sessionID: "child" },
     });
+    const afterIdle = await repository(h, (runs) => ({
+      child: runs.getSession("child"),
+      endedEvents: runs.listEvents(run, 100).filter((event) => event.kind === "session.ended"),
+    }));
+    expect(afterIdle.child?.ended_at).toBeNull();
+    expect(afterIdle.endedEvents).toEqual([]);
+
+    await h.fake.emit("session.deleted", {
+      created: TIME + 6_000,
+      data: { sessionID: "child" },
+    });
 
     const state = await repository(h, (runs) => ({
       parent: runs.getSession("parent"),
@@ -137,7 +148,7 @@ describe("session and message event ingestion", () => {
       parent_id: "parent",
       agent: "developer",
       started_at: new Date(TIME + 1_000).toISOString(),
-      ended_at: new Date(TIME + 5_000).toISOString(),
+      ended_at: new Date(TIME + 6_000).toISOString(),
     });
     expect(state.messages).toHaveLength(1);
     expect(state.messages[0]).toMatchObject({

@@ -11,6 +11,7 @@ import { resolveScopeGlobs, type StackProfile } from "../stack/profile";
 import { isPhase, phaseIndex, type Phase } from "../state/phases";
 import { resolveSessionRun, type RunRow } from "../state/runs";
 import type { ToolRuntime } from "../tools/runtime";
+import { findBlockedApprovalCommand } from "./cli-approval";
 
 export interface ToolBeforeEvent {
   readonly tool: string;
@@ -29,6 +30,7 @@ export type GateDenialCode =
   | "scope_root"
   | "scope_outside_project"
   | "cli_approval_blocked"
+  | "docs_commit_blocked"
   | "plan_agent_blocked"
   | "unresolved_run";
 
@@ -103,19 +105,29 @@ export function evaluateGate(
 
   const command = extractShellCommand(event.tool, event.input);
   if (command) {
-    const normalized = command.replace(/\s+/g, " ");
-    const blocked = ["team lessons approve", "team prompts approve"]
-      .find((value) => normalized.includes(value));
+    const blocked = findBlockedApprovalCommand(command);
     if (blocked) {
       return deny(
         "cli_approval_blocked",
         [
-          `Direct CLI approval ('${blocked}') is blocked in agent sessions.`,
+          `Direct CLI approval ('${blocked.phrase}') is blocked in agent sessions.`,
           "Ask the human to run the approval command outside OpenCode; agents cannot approve their own lessons or prompts.",
         ].join(" "),
         traces,
       );
     }
+  }
+
+  if (event.tool === "team_commit_docs" && role !== "docs") {
+    return deny(
+      "docs_commit_blocked",
+      [
+        "team_commit_docs is only available to the docs agent during the docs phase.",
+        `Caller agent '${event.agent}' is not allowed to commit documentation.`,
+        "No commit was created.",
+      ].join(" "),
+      traces,
+    );
   }
 
   if (!runtime.runs) {
@@ -135,6 +147,16 @@ export function evaluateGate(
   const run = resolved.run;
   if (!isPhase(run.phase)) return unresolved(`Run ${run.id} has an invalid phase.`, traces, run);
   const phase = run.phase;
+
+  if (event.tool === "team_commit_docs" && phase !== "docs") {
+    return deny(
+      "docs_commit_blocked",
+      `team_commit_docs is only available during the docs phase; run ${run.id} is in '${phase}'. No commit was created.`,
+      traces,
+      run,
+      phase,
+    );
+  }
 
   if (extractSubagentAgent(event.tool, event.input) === "plan") {
     return deny(

@@ -28,6 +28,11 @@ interface TraceHarness {
 const directories: string[] = [];
 const databases: TeamDatabase[] = [];
 
+// Synthetic credential-shaped fixtures are assembled at runtime so committed
+// test source never contains a contiguous secret-shaped literal.
+const GITHUB_SHAPED_TOKEN = ["ghp", "_", "abcdefghijklmnopqrstuvwxyz0123456789"].join("");
+const OPENAI_SHAPED_TOKEN = ["sk", "-", "abcdefghijklmnopqrstuvwxyz"].join("");
+
 afterEach(() => {
   for (const db of databases.splice(0)) {
     try {
@@ -155,7 +160,7 @@ describe("tool call tracing", () => {
     }, {
       output: {
         ok: true,
-        token: "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        token: GITHUB_SHAPED_TOKEN,
         message: "Authorization: Bearer supersecret",
       },
     }));
@@ -210,7 +215,7 @@ describe("tool call tracing", () => {
     const spans = new TraceSpans();
     const traceAfter = createTraceAfterHandler(h.runtime, spans);
 
-    traceAfter(failed({ id: "call-error" }, "boom sk-abcdefghijklmnopqrstuvwxyz"));
+    traceAfter(failed({ id: "call-error" }, `boom ${OPENAI_SHAPED_TOKEN}`));
     traceAfter(completed({ id: "call-expected" }, { output: { ok: false, error: "denied" } }));
 
     const calls = rows(h.db);

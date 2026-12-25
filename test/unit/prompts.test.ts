@@ -5,7 +5,7 @@ import {
   REVIEW_WAVE_HEADING,
   withReviewWaveGuidance,
 } from "../../src/prompts/review-wave";
-import { ROLE_IDS } from "../../src/roles";
+import { ROLE_BY_ID, ROLE_IDS } from "../../src/roles";
 
 const STACK_DENYLIST = [
   /\bnpm\s+/i,
@@ -39,9 +39,17 @@ describe("built-in role prompts", () => {
     expect(DEFAULT_PROMPTS.developer).toContain("impl-notes.md");
     expect(DEFAULT_PROMPTS.tester).toContain("test-report.md");
     expect(DEFAULT_PROMPTS.tester).toContain("RESULT: PASS");
+    expect(DEFAULT_PROMPTS.tester).toContain("COMMAND: <exact command from the Stack Profile>");
     expect(DEFAULT_PROMPTS.tester).toContain("EXIT: 0");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("COMMAND: <exact command from the Stack Profile>");
     expect(DEFAULT_PROMPTS.qa).toContain("VERDICT: PASS");
+    expect(DEFAULT_PROMPTS.qa).toContain("GENERATION: <n>");
+    expect(DEFAULT_PROMPTS.qa).toContain("review_wave.generation");
+    expect(DEFAULT_PROMPTS.qa).toContain("gate.freshness.expected");
     expect(DEFAULT_PROMPTS.adversary).toContain("BLOCKERS: 0");
+    expect(DEFAULT_PROMPTS.adversary).toContain("GENERATION: <n>");
+    expect(DEFAULT_PROMPTS.adversary).toContain("review_wave.generation");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("GENERATION: <n>");
     expect(DEFAULT_PROMPTS.docs).toContain("docs.md");
     expect(DEFAULT_PROMPTS.docs).toContain("Create it early");
     expect(DEFAULT_PROMPTS.docs).toContain("Do not generate a patch through a script");
@@ -49,6 +57,11 @@ describe("built-in role prompts", () => {
     expect(DEFAULT_PROMPTS.retro).toContain("team_lesson_propose");
     expect(DEFAULT_PROMPTS.retro).toContain("proposals/<role>.<timestamp>.md");
     expect(DEFAULT_PROMPTS.retro).not.toContain("Do not propose");
+    expect(DEFAULT_PROMPTS.retro).toContain("newly proposed lesson IDs");
+    expect(DEFAULT_PROMPTS.retro).toContain("pending count");
+    expect(DEFAULT_PROMPTS.retro).toContain("team lessons review");
+    expect(DEFAULT_PROMPTS.retro).toContain("team lessons approve <id...>");
+    expect(DEFAULT_PROMPTS.retro).toContain("team lessons reject <id...>");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("brainstorm -> spec -> plan -> implement -> test -> qa -> adversary -> docs -> retro -> done");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("ask the human");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("team_worktree");
@@ -65,6 +78,13 @@ describe("built-in role prompts", () => {
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("never ask a different role to persist another role's artifact");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("If a subagent reaches its step limit");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("a deterministic script, or a patch generator as a scribe");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("Step budgets");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("team_status.step_budgets");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("stepsSource");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("80%");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("no runtime step-budget extension tool");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("focused re-dispatch");
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("models.params.<role>.maxSteps");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("The lead never commits");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("Commit the existing verified tree now");
     expect(DEFAULT_PROMPTS["team-lead"]).toContain("spec and plan -> spec");
@@ -76,6 +96,72 @@ describe("built-in role prompts", () => {
     expect(DEFAULT_PROMPTS.developer).toContain("For a sequential task in the main checkout");
     expect(DEFAULT_PROMPTS.developer).toContain("never leave verified work uncommitted");
     expect(DEFAULT_PROMPTS.developer).toContain("or ask the lead to commit");
+  });
+
+  test("names the full test-gate schema and prohibits background verification commands", () => {
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("Test gate errors always include the full footer schema");
+    for (const role of ["team-lead", "tester"] as const) {
+      const prompt = DEFAULT_PROMPTS[role];
+      expect(prompt).toContain("COMMAND");
+      expect(prompt).toContain("RESULT");
+      expect(prompt).toContain("EXIT");
+      expect(prompt.toLowerCase()).toContain("never background");
+      expect(prompt).toContain("foreground");
+      expect(prompt).toContain("pending_background_jobs");
+    }
+    expect(DEFAULT_PROMPTS["team-lead"]).toContain("team_status.pending_jobs");
+    expect(DEFAULT_PROMPTS.tester).toContain("team_status.pending_jobs");
+  });
+
+  test("keeps cross-role mechanics coherent for reviews, docs, budgets, retries, and background jobs", () => {
+    for (const role of ["qa", "adversary"] as const) {
+      const prompt = DEFAULT_PROMPTS[role];
+      expect(prompt).toContain("GENERATION: <n>");
+      expect(prompt).toContain("team_status.review_wave.generation");
+      expect(prompt).toContain("team_status.gate.freshness.expected");
+      expect(prompt).toContain("stale_review_artifact");
+    }
+    const lead = DEFAULT_PROMPTS["team-lead"];
+    expect(lead).toContain("stale_review_artifact");
+    expect(lead).toContain("<run>/archive/<stem>.g<old>.md");
+    expect(lead).toContain('failure_kind="infrastructure"');
+    expect(lead).toContain("maxInfraRetries");
+    expect(lead).toContain("fresh, unconsumed corroborating event");
+    expect(lead).toContain("workflow loop counter");
+    expect(lead).toContain("team_commit_docs");
+    expect(lead).toContain("no shell");
+    expect(lead).toContain("no config knob");
+    expect(lead).toContain("verification-only");
+
+    const docs = DEFAULT_PROMPTS.docs;
+    expect(docs).toContain("team_commit_docs");
+    expect(docs).toContain("verification-only");
+    expect(docs).toMatch(/no shell/i);
+    expect(docs).toContain("no config knob");
+    expect(docs).toContain("changed: false");
+    expect(docs).toContain("no remote or repository-management actions");
+    expect(ROLE_BY_ID.docs.toolNeeds).toContain("team_commit_docs");
+    for (const role of ROLE_IDS.filter((id) => id !== "docs")) {
+      expect(ROLE_BY_ID[role].toolNeeds).not.toContain("team_commit_docs");
+    }
+
+    expect(DEFAULT_PROMPTS.retro).toContain("newly proposed lesson IDs");
+    expect(DEFAULT_PROMPTS.retro).toContain("pending count");
+    expect(DEFAULT_PROMPTS.retro).toContain("team lessons review");
+
+    for (const role of ["team-lead", "tester"] as const) {
+      const prompt = DEFAULT_PROMPTS[role];
+      expect(prompt).toContain("pending_background_jobs");
+      expect(prompt).toContain("team_status.pending_jobs");
+      expect(prompt).toContain("RESULT");
+      expect(prompt).toContain("COMMAND");
+      expect(prompt).toContain("EXIT");
+    }
+
+    const all = Object.values(DEFAULT_PROMPTS).join("\n");
+    expect(all).not.toMatch(/\bdeveloper\b[^\n]{0,30}\b80\b/);
+    expect(all).not.toMatch(/\badversary\b[^\n]{0,30}\b60\b/);
+    expect(all).not.toContain("does not delete, move, archive, or freshness-check");
   });
 
   test("adds Code Mode and artifact-path guidance to every effective prompt", () => {
@@ -113,8 +199,11 @@ describe("built-in role prompts", () => {
     expect(getDefaultPrompt("team-lead", { reviewWave: true })).toContain("review_wave.ready");
     expect(getDefaultPrompt("team-lead", { reviewWave: true })).toContain("qa -> docs");
     expect(getDefaultPrompt("team-lead", { reviewWave: true })).toContain("never rewind to `adversary`");
+    expect(getDefaultPrompt("team-lead", { reviewWave: true })).toContain("stale_review_artifact");
     expect(getDefaultPrompt("qa", { reviewWave: true })).toContain("You own only `qa.md`");
+    expect(getDefaultPrompt("qa", { reviewWave: true })).toContain("GENERATION: <n>");
     expect(getDefaultPrompt("adversary", { reviewWave: true })).toContain("BLOCKERS: 0");
+    expect(getDefaultPrompt("adversary", { reviewWave: true })).toContain("GENERATION: <n>");
     expect(getDefaultPrompt("docs", { reviewWave: true })).toContain("after the review barrier passes");
   });
 

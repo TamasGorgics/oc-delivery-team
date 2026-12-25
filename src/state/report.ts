@@ -10,6 +10,13 @@ import type {
   ToolCallRow,
 } from "./runs";
 import { parseJsonRecord } from "./runs";
+import type { BackgroundJob } from "./background-jobs";
+import type { LessonRow } from "./lessons";
+import {
+  computeStepBudgets,
+  defaultStepBudgets,
+  type StepBudgetSeed,
+} from "./step-budgets";
 import { ensureDirectory, runDirectory } from "./paths";
 
 export interface ReportInput {
@@ -21,6 +28,9 @@ export interface ReportInput {
   readonly toolCalls?: readonly ToolCallRow[];
   readonly messages?: readonly MessageRow[];
   readonly sessions?: readonly SessionRow[];
+  readonly stepBudgets?: readonly StepBudgetSeed[];
+  readonly pendingLessons?: readonly LessonRow[];
+  readonly pendingJobs?: readonly BackgroundJob[];
   readonly now?: string;
 }
 
@@ -116,6 +126,58 @@ export function renderRunReport(input: ReportInput): string {
     );
   }
   lines.push("");
+  const stepBudgets = computeStepBudgets(
+    input.stepBudgets && input.stepBudgets.length > 0 ? input.stepBudgets : defaultStepBudgets(),
+    { messages, sessions },
+  );
+  lines.push("## Step budgets");
+  lines.push("");
+  lines.push(
+    `Warning threshold: ${Math.round(stepBudgets.threshold * 100)}% of configured budget. Observed steps are best-effort from recorded messages rows.`,
+  );
+  lines.push("");
+  lines.push("| Role | Budget | Steps source | Observed | Warning |");
+  lines.push("|---|---:|---|---:|---|");
+  const budgetEntries = Object.values(stepBudgets.roles)
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+  if (budgetEntries.length === 0) {
+    lines.push("| _none_ | | | | |");
+  } else {
+    for (const entry of budgetEntries) {
+      const budget = entry.steps === undefined ? "unlimited" : String(entry.steps);
+      const observed = entry.steps === undefined ? String(entry.observed) : `${entry.observed}/${entry.steps}`;
+      lines.push(
+        `| ${entry.role} | ${budget} | ${entry.stepsSource} | ${observed} | ${entry.warning ? "yes" : "no"} |`,
+      );
+    }
+  }
+  if (stepBudgets.warnings.length > 0) {
+    lines.push("");
+    lines.push("Warnings:");
+    for (const warning of stepBudgets.warnings) {
+      lines.push(`- ${warning.message}`);
+    }
+  }
+  lines.push("");
+  lines.push(
+    "Continue a near-budget role with `team_loop` plus a focused re-dispatch; budget changes require `models.params.<role>.maxSteps` config and reload (no runtime extension tool).",
+  );
+  lines.push("");
+
+  lines.push("## Pending background jobs");
+  lines.push("");
+  const pendingJobs = input.pendingJobs ?? [];
+  lines.push(`Pending background jobs: ${pendingJobs.length}.`);
+  if (pendingJobs.length > 0) {
+    lines.push("");
+    for (const job of pendingJobs) {
+      const agent = job.agent ?? "unknown";
+      lines.push(
+        `- ${job.started_at} [${agent}] ${job.command} (session ${job.session_id}, shell ${job.shell_id})`,
+      );
+    }
+  }
+  lines.push("");
 
   lines.push("## Sessions");
   lines.push("");
@@ -178,6 +240,22 @@ export function renderRunReport(input: ReportInput): string {
   } else {
     for (const note of input.notes) {
       lines.push(`- ${note.at} [${note.kind}] ${note.text}`);
+    }
+  }
+  lines.push("");
+
+  lines.push("## Pending Lesson Approvals");
+  lines.push("");
+  const pendingLessons = input.pendingLessons ?? [];
+  if (pendingLessons.length === 0) {
+    lines.push("Pending approvals: 0.");
+  } else {
+    lines.push(
+      `Pending approvals: ${pendingLessons.length} (IDs: ${pendingLessons.map((lesson) => lesson.id).join(", ")}).`,
+    );
+    lines.push("");
+    for (const lesson of pendingLessons) {
+      lines.push(`- #${lesson.id} [${lesson.role}] ${lesson.text.replace(/\s+/g, " ").trim()}`);
     }
   }
   lines.push("");

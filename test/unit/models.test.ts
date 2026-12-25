@@ -13,7 +13,11 @@ describe("model routing", () => {
       expect(role?.source).toBe("inherit");
     }
     expect(resolution.routes["team-lead"]?.steps).toBeUndefined();
-    expect(resolution.routes.developer?.steps).toBe(80);
+    expect(resolution.routes["team-lead"]?.stepsSource).toBe("unlimited");
+    expect(resolution.routes.developer?.steps).toBe(100);
+    expect(resolution.routes.developer?.stepsSource).toBe("default");
+    expect(resolution.routes.adversary?.steps).toBe(80);
+    expect(resolution.routes.adversary?.stepsSource).toBe("default");
     expect(resolution.snapshot.events.some((event) => event.type === "model.diversity_warning")).toBe(true);
   });
 
@@ -125,6 +129,7 @@ describe("model routing", () => {
 
     expect(route?.model).toBe("provider/code#low");
     expect(route?.steps).toBe(12);
+    expect(route?.stepsSource).toBe("config");
     expect(route?.requestOptions).toEqual({ temperature: 0.25, topP: 0.8, maxTokens: 1200 });
     expect(route?.params).toMatchObject({
       temperature: 0.25,
@@ -164,7 +169,8 @@ describe("model routing", () => {
     const route = resolution.routes.developer;
 
     expect(route?.requestOptions).toEqual({});
-    expect(route?.steps).toBe(80);
+    expect(route?.steps).toBe(100);
+    expect(route?.stepsSource).toBe("default");
     expect(route?.params).not.toHaveProperty("temperature");
     expect(route?.params).not.toHaveProperty("topP");
     expect(route?.params).not.toHaveProperty("reasoningEffort");

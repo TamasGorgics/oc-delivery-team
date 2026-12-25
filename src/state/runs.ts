@@ -1,6 +1,12 @@
 import type { ModelResolutionSource } from "../models";
 import type { TeamDatabase } from "./db";
+import {
+  INFRA_RETRY_EVENT,
+  INFRASTRUCTURE_FAILURE_CONSUMED_EVENT,
+  INFRASTRUCTURE_FAILURE_EVENT,
+} from "./infra-failures";
 import type { Phase } from "./phases";
+import { redactSecrets } from "./privacy";
 import { serializeTraceJson } from "./trace";
 
 export type RunStatus = "open" | "blocked" | "closed" | "aborted";
@@ -313,6 +319,54 @@ export class RunRepository {
       [runId, kind],
     );
     return row ? Number(row.count) : 0;
+  }
+
+  /** Background job events for a run in ingestion order (append-only replay). */
+  listBackgroundJobEvents(runId: string): EventRow[] {
+    return this.db.all<EventRow>(
+      `SELECT * FROM events
+       WHERE run_id = ? AND kind IN ('background_job.started', 'background_job.ended', 'background_job.cleared')
+       ORDER BY id`,
+      [runId],
+    );
+  }
+
+  countInfraRetries(runId: string): number {
+    return this.countEvents(runId, INFRA_RETRY_EVENT);
+  }
+
+  findUnconsumedInfrastructureFailure(runId: string): EventRow | undefined {
+    const rows = this.db.all<EventRow>(
+      "SELECT * FROM events WHERE run_id = ? AND kind IN (?, ?) ORDER BY id",
+      [runId, INFRASTRUCTURE_FAILURE_EVENT, INFRASTRUCTURE_FAILURE_CONSUMED_EVENT],
+    );
+    const consumed = new Set<number>();
+    for (const row of rows) {
+      if (row.kind !== INFRASTRUCTURE_FAILURE_CONSUMED_EVENT) continue;
+      const id = Number(parseJsonRecord(row.data_json).failure_event_id);
+      if (Number.isInteger(id)) consumed.add(id);
+    }
+    return rows.find((row) => (
+      row.kind === INFRASTRUCTURE_FAILURE_EVENT && !consumed.has(Number(row.id))
+    ));
+  }
+
+  addEvent(input: {
+    readonly runId?: string | null;
+    readonly kind: string;
+    readonly data?: Readonly<Record<string, unknown>>;
+    readonly at?: string;
+  }): number {
+    const result = this.db.run(
+      "INSERT INTO events (run_id, at, kind, data_json) VALUES (?, ?, ?, ?)",
+      [
+        input.runId ?? null,
+        input.at ?? this.now(),
+        input.kind,
+        serializeTraceJson(redactSecrets(input.data ?? {})),
+      ],
+    );
+    return Number(result.lastInsertRowid);
   }
 
   listToolCalls(runId: string, limit?: number): ToolCallRow[] {

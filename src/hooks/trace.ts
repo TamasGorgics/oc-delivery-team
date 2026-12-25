@@ -8,6 +8,7 @@ import {
   utf8Bytes,
 } from "../state/privacy";
 import type { ToolRuntime } from "../tools/runtime";
+import { emitInfrastructureFailure } from "./infra-failure";
 
 export interface ToolBeforeEvent {
   readonly tool: string;
@@ -176,6 +177,16 @@ export function createTraceAfterHandler(
         ...(input !== undefined ? { input } : {}),
         outputPreview: preview,
       });
+
+      if (!completed && isSubagentTool(event.tool)) {
+        emitInfrastructureFailure(runtime.trace, event.error, {
+          runId: run.runId,
+          sessionId,
+          agent,
+          toolCallId,
+          phase: run.phase,
+        });
+      }
     } catch (error) {
       safeTraceError(runtime, "execute.after", error);
     }
@@ -240,6 +251,10 @@ function errorText(error: unknown): string {
     return (error as { message: string }).message;
   }
   return typeof error === "string" ? error : JSON.stringify(error ?? "tool error");
+}
+
+function isSubagentTool(tool: string): boolean {
+  return tool === "subagent" || tool === "task";
 }
 
 function inputRecord(input: unknown): Record<string, unknown> {

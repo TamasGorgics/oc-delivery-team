@@ -16,6 +16,7 @@ const temporaryDirectories: string[] = [];
 
 const EXPECTED_TOOL_NAMES = [
   "team_advance",
+  "team_commit_docs",
   "team_lesson_propose",
   "team_loop",
   "team_note",
@@ -112,7 +113,7 @@ describe("delivery-team plugin registration", () => {
     assertCleanup(defaultCleanup);
 
     expect(defaultFake.state.tools.has("team_worktree")).toBe(true);
-    expect(defaultFake.state.tools.size).toBe(10);
+    expect(defaultFake.state.tools.size).toBe(11);
     expect([...defaultFake.state.tools.keys()].sort()).toEqual([...EXPECTED_TOOL_NAMES]);
     for (const role of waveRoles) {
       expect(defaultFake.state.agents.get(role)?.system).toContain(REVIEW_WAVE_HEADING);
@@ -146,7 +147,7 @@ describe("delivery-team plugin registration", () => {
     const disabledCleanup = await deliveryTeam.setup(disabledFake.context);
     assertCleanup(disabledCleanup);
     expect(disabledFake.state.tools.has("team_worktree")).toBe(true);
-    expect(disabledFake.state.tools.size).toBe(10);
+    expect(disabledFake.state.tools.size).toBe(11);
     expect([...disabledFake.state.tools.keys()].sort()).toEqual([...EXPECTED_TOOL_NAMES]);
     expect([...disabledFake.state.commands.keys()]).toEqual(["team", "team-status", "team-retro"]);
     expect([...disabledFake.state.agents.keys()].sort()).toEqual([...ROLE_IDS].sort());

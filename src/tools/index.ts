@@ -1,5 +1,6 @@
 import type { Info as ToolInfo } from "@opencode/plugin/promise/tool";
 import { createAdvanceTool } from "./advance";
+import { createCommitDocsTool } from "./commit-docs";
 import { createLessonTool } from "./lesson";
 import { createLoopTool } from "./loop";
 import { createNoteTool } from "./note";
@@ -21,6 +22,7 @@ export function createTeamTools(runtime: ToolRuntime): readonly ToolInfo[] {
     createNoteTool(runtime),
     ...createStackTools(runtime),
     createWorktreeTool(runtime),
+    createCommitDocsTool(runtime),
   ];
   return tools;
 }

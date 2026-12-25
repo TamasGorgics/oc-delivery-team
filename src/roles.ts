@@ -34,6 +34,9 @@ export type RoleMode = "primary" | "subagent";
 
 export type WriteScope = "none" | "root" | "source" | "tests" | "docs";
 
+/** Where the effective step budget came from: role default, configured maxSteps, or no limit. */
+export type StepsSource = "default" | "config" | "unlimited";
+
 export interface PermissionRule {
   readonly action: string;
   readonly resource: string;
@@ -133,7 +136,7 @@ export const ROLES: readonly RoleDefinition[] = [
     color: ROLE_COLORS.developer,
     mode: "subagent",
     tier: "coding",
-    maxSteps: 80,
+    maxSteps: 100,
     artifacts: ["impl-notes.md"],
     promptId: "developer",
     readOnly: false,
@@ -181,7 +184,7 @@ export const ROLES: readonly RoleDefinition[] = [
     color: ROLE_COLORS.adversary,
     mode: "subagent",
     tier: "reasoning",
-    maxSteps: 60,
+    maxSteps: 80,
     artifacts: ["adversary.md"],
     promptId: "adversary",
     readOnly: false,
@@ -204,7 +207,7 @@ export const ROLES: readonly RoleDefinition[] = [
     writesSource: false,
     writeScope: "docs",
     shell: "deny",
-    toolNeeds: [...COMMON_TOOLS, "edit", "write", "patch", "team_stack"],
+    toolNeeds: [...COMMON_TOOLS, "edit", "write", "patch", "team_stack", "team_commit_docs"],
   },
   {
     id: "retro",
@@ -281,6 +284,14 @@ export function rolePermissionRules(
   } else {
     rules.push({ action: "shell", resource: "*", effect: "allow" });
   }
+
+  // Documentation commits are mechanical and restricted to the docs agent; the
+  // tool itself and the gate hook also require the run to be in the docs phase.
+  rules.push({
+    action: "team_commit_docs",
+    resource: "*",
+    effect: role.id === "docs" ? "allow" : "deny",
+  });
 
   return rules;
 }

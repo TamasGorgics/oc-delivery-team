@@ -3,6 +3,17 @@ import type { LessonRow } from "../state/lessons";
 export const LESSON_EXPORT_DIRNAME = "lessons-export";
 export const STALE_MIN_HIT_COUNT = 5;
 
+/** Columns rendered by the human-only `team lessons review` plain-text table. */
+export const LESSON_REVIEW_COLUMNS = [
+  "ID",
+  "ROLE",
+  "STACK",
+  "SOURCE RUN",
+  "STATUS",
+  "HITS",
+  "TEXT",
+] as const;
+
 export interface StaleLesson extends LessonRow {
   readonly reason: "high_hits_without_evidence";
   readonly age_days: number | null;
@@ -28,6 +39,33 @@ export function renderLessonExport(role: string, lessons: readonly LessonRow[]):
     const stack = lesson.stack_tag && lesson.stack_tag !== "*" ? `[${lesson.stack_tag}] ` : "";
     lines.push(`- ${stack}${text}`);
   }
+  return `${lines.join("\n")}\n`;
+}
+
+export function renderLessonReviewTable(lessons: readonly LessonRow[]): string {
+  const rows = lessons.map((lesson) => [
+    String(lesson.id),
+    lesson.role,
+    lesson.stack_tag,
+    lesson.source_run ?? "-",
+    lesson.status,
+    String(lesson.hit_count),
+    lesson.text.replace(/\s+/g, " ").trim(),
+  ]);
+  const widths = LESSON_REVIEW_COLUMNS.map((header, index) =>
+    Math.max(header.length, ...rows.map((row) => (row[index] as string).length))
+  );
+  const formatRow = (cells: readonly string[]): string =>
+    cells
+      .map((cell, index) => index === cells.length - 1 ? cell : cell.padEnd(widths[index] as number))
+      .join("  ")
+      .trimEnd();
+  const separator = widths.map((width, index) => "-".repeat(index === widths.length - 1 ? 4 : width));
+  const lines = [
+    formatRow([...LESSON_REVIEW_COLUMNS]),
+    formatRow(separator),
+    ...rows.map(formatRow),
+  ];
   return `${lines.join("\n")}\n`;
 }
 

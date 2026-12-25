@@ -1,4 +1,5 @@
 import {
+  CONTAINMENT_SIMILARITY_THRESHOLD,
   DUPLICATE_SIMILARITY_THRESHOLD,
   MAX_LESSONS_PER_RUN,
   MAX_LESSON_CHARS,
@@ -30,6 +31,10 @@ interface LessonInput {
   readonly text: string;
   readonly evidence?: string;
   readonly stack?: string;
+}
+
+function roundSimilarity(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
 }
 
 export function createLessonTool(runtime: ToolRuntime) {
@@ -96,15 +101,27 @@ export function createLessonTool(runtime: ToolRuntime) {
       const run = resolved.run;
       touchSession(runtime, context, run.id);
 
-      const existing = services.lessons.findDuplicate(role, text);
+      const existing = services.lessons.findDuplicateMatch(role, text);
       if (existing) {
+        const matched = existing.lesson;
+        const detail = {
+          existing_id: matched.id,
+          existing_status: matched.status,
+          matched_lesson_id: matched.id,
+          matched_lesson_status: matched.status,
+          matched_lesson_role: matched.role,
+          score: roundSimilarity(existing.score),
+          jaccard: roundSimilarity(existing.jaccard),
+          containment: roundSimilarity(existing.containment),
+          reason: existing.reason,
+          similarity_threshold: DUPLICATE_SIMILARITY_THRESHOLD,
+          containment_similarity_threshold: CONTAINMENT_SIMILARITY_THRESHOLD,
+        };
         runtime.trace.event(
           "lesson.duplicate",
           {
             role,
-            existing_id: existing.id,
-            existing_status: existing.status,
-            similarity_threshold: DUPLICATE_SIMILARITY_THRESHOLD,
+            ...detail,
           },
           {
             runId: run.id,
@@ -115,9 +132,12 @@ export function createLessonTool(runtime: ToolRuntime) {
           },
         );
         return failure(
-          `Lesson ${existing.id} already covers this guidance. Use the existing lesson or make the new proposal materially different.`,
+          [
+            `Lesson ${matched.id} already covers this guidance (matched by ${existing.reason}, score ${roundSimilarity(existing.score)}).`,
+            "Use the existing lesson or make the new proposal materially different.",
+          ].join(" "),
           "duplicate_lesson",
-          { existing_id: existing.id, existing_status: existing.status },
+          detail,
         );
       }
 
@@ -130,6 +150,17 @@ export function createLessonTool(runtime: ToolRuntime) {
         );
       }
 
+      const nearMatches = services.lessons.findNearMatches(role, text).map((match) => ({
+        id: match.lesson.id,
+        lesson_id: match.lesson.id,
+        role: match.lesson.role,
+        status: match.lesson.status,
+        text: match.lesson.text,
+        score: roundSimilarity(match.score),
+        jaccard: roundSimilarity(match.jaccard),
+        containment: roundSimilarity(match.containment),
+      }));
+
       const id = services.lessons.insert({
         role,
         text,
@@ -139,7 +170,13 @@ export function createLessonTool(runtime: ToolRuntime) {
       });
       runtime.trace.event(
         "lesson.proposed",
-        { lesson_id: id, role, stack_tag: stackTag, proposal_count: proposalCount + 1 },
+        {
+          lesson_id: id,
+          role,
+          stack_tag: stackTag,
+          proposal_count: proposalCount + 1,
+          near_match_count: nearMatches.length,
+        },
         {
           runId: run.id,
           sessionId: identity.sessionId,
@@ -149,6 +186,15 @@ export function createLessonTool(runtime: ToolRuntime) {
         },
       );
 
+      const reviewHint = [
+        "A human must review pending proposals with `team lessons review`",
+        "and approve with `team lessons approve` before it can be injected.",
+      ].join(" ");
+      const nearMatchHint = nearMatches.length > 0
+        ? `Similar existing lessons (non-blocking; review before relying on this proposal): ${
+          nearMatches.map((match) => `#${match.id} (${match.score.toFixed(2)})`).join(", ")
+        }.`
+        : undefined;
       return ok(
         {
           run: run.id,
@@ -156,10 +202,13 @@ export function createLessonTool(runtime: ToolRuntime) {
           role,
           stack_tag: stackTag,
           status: "proposed",
+          review_hint: reviewHint,
+          near_matches: nearMatches,
         },
         [
           `Proposed lesson ${id} for ${role} (stack: ${stackTag}) on run ${run.id}.`,
-          "A human must approve it with the team CLI before it can be injected.",
+          reviewHint,
+          ...(nearMatchHint ? [nearMatchHint] : []),
         ].join(" "),
       );
     },

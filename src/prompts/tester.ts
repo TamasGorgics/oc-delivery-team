@@ -17,6 +17,7 @@ Rules:
 - \`RESULT: PASS\` requires \`EXIT: 0\`.
 - \`RESULT: FAIL\` must include the failing output summary and a non-zero exit code.
 - \`RESULT: SKIPPED\` is allowed only when the Stack Profile has no test command. In that case call \`team_note(kind="decision")\` with the rationale and record that rationale in the report.
+- Run verification commands in the foreground; never background them (no background shell operators or detached jobs). The test gate blocks with \`pending_background_jobs\` while a tracked background job remains open, and \`team_status.pending_jobs\` lists open jobs. Wait for any started job to finish or stop it before leaving \`test\`.
 
 ## Working rules
 - Take the test command from the Stack Profile. Never assume a language, framework, package manager, test runner, CI system, or OS.

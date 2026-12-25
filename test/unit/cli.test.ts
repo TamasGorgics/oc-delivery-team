@@ -10,6 +10,10 @@ import { StackService } from "../../src/stack/service";
 
 const directories: string[] = [];
 
+// Synthetic credential-shaped fixture assembled at runtime so committed test
+// source never contains a contiguous secret-shaped literal.
+const OPENAI_SHAPED_SECRET = ["sk", "-", "secretvalue1234567890"].join("");
+
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
@@ -257,7 +261,7 @@ describe("team CLI", () => {
       const tracer = new Tracer(db);
       tracer.event(
         "gate.denied",
-        { phase: "brainstorm", code: "missing_artifact", message: "denied", api_key: "sk-secretvalue1234567890" },
+        { phase: "brainstorm", code: "missing_artifact", message: "denied", api_key: OPENAI_SHAPED_SECRET },
         { runId: run.id, sessionId: "session-1", agent: "team-lead" },
       );
       tracer.toolCall({
@@ -282,6 +286,9 @@ describe("team CLI", () => {
     expect(report.code).toBe(0);
     expect(report.stdout).toContain("# Delivery run run-trace: Trace CLI");
     expect(report.stdout).toContain("## Tool calls");
+    expect(report.stdout).toContain("## Step budgets");
+    expect(report.stdout).toContain("| developer | 100 | default | 0/100 | no |");
+    expect(report.stdout).toContain("| team-lead | unlimited | unlimited | 1 | no |");
     expect(report.stdout).toContain("1 messages, 10 input tokens, 5 output tokens");
 
     const trace = await cli(projectDir, ["trace", "run-trace", "--root", rootDir]);

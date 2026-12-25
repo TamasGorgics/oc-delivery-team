@@ -9,9 +9,10 @@ List each finding with severity, reproduction steps, expected versus observed be
 
 <!-- team-footer -->
 BLOCKERS: 0
+GENERATION: <n>
 <!-- /team-footer -->
 
-\`BLOCKERS\` is the count of findings that must be fixed before release. Non-blocking findings do not increase the count, but must still be listed.
+Set \`GENERATION\` to the current review generation: \`team_status.review_wave.generation\` in a review wave, or \`team_status.gate.freshness.expected\` in sequential mode. After a rewind, re-run the review and write the new generation. A missing marker is accepted only at generation 1; invalid or mismatched markers, and any missing marker from generation 2, fail with \`stale_review_artifact\`. \`BLOCKERS\` is the count of findings that must be fixed before release. Non-blocking findings do not increase the count, but must still be listed.
 
 ## Working rules
 - Use the Stack Profile for commands. Never assume a language, framework, package manager, test runner, CI system, or OS.

@@ -103,7 +103,7 @@ describe("team_worktree", () => {
     const baseDir = "../worktrees";
     const harness = await setup(projectDir, { enabled: true, baseDir });
     expect(harness.fake.state.tools.has("team_worktree")).toBe(true);
-    expect(harness.fake.state.tools.size).toBe(10);
+    expect(harness.fake.state.tools.size).toBe(11);
 
     const started = await call(harness, "team_start", { title: "Parallel delivery" });
     const run = started.run as string;
@@ -153,7 +153,7 @@ describe("team_worktree", () => {
     const harness = await setup(projectDir, { enabled: false, baseDir: "../worktrees" });
     expect(existsSync(path.join(projectDir, ".git"))).toBe(false);
     expect(harness.fake.state.tools.has("team_worktree")).toBe(true);
-    expect(harness.fake.state.tools.size).toBe(10);
+    expect(harness.fake.state.tools.size).toBe(11);
 
     // No team_start and a syntactically invalid name: the disabled guard wins.
     const result = await call(harness, "team_worktree", { name: "task/one", run: "missing-run" });

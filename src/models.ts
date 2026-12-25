@@ -6,7 +6,7 @@ import {
   type ModelReference,
 } from "./compat";
 import type { ModelsConfig } from "./config";
-import { enabledRoles, type ModelTier, type RoleId } from "./roles";
+import { enabledRoles, type ModelTier, type RoleId, type StepsSource } from "./roles";
 
 export type ModelResolutionSource = "role" | "tier" | "default" | "inherit" | "fallback";
 
@@ -41,6 +41,7 @@ export interface RoleModelResolution {
   readonly source: ModelResolutionSource;
   readonly params: Readonly<Record<string, unknown>>;
   readonly steps?: number;
+  readonly stepsSource: StepsSource;
   readonly requestOptions: RequestModelOptions;
 }
 
@@ -171,11 +172,19 @@ export function resolveModels(
       events,
     );
     const effectiveReference = normalized.reference ?? initialEffectiveReference;
-    const steps = normalized.params.maxSteps === undefined
-      ? role.maxSteps
-      : normalized.params.maxSteps as number;
+    const configuredSteps = normalized.params.maxSteps as number | undefined;
+    const steps = configuredSteps === undefined ? role.maxSteps : configuredSteps;
+    const stepsSource: StepsSource = configuredSteps !== undefined
+      ? "config"
+      : role.maxSteps !== undefined
+        ? "default"
+        : "unlimited";
     const snapshotParams: Record<string, unknown> = { ...normalized.params };
     if (steps !== undefined) snapshotParams.maxSteps = steps;
+    // Keep the source alongside the effective cap in snapshots so runs and
+    // reports can distinguish role defaults from configured budgets without a
+    // schema change.
+    snapshotParams.stepsSource = stepsSource;
 
     routes[role.id] = {
       role: role.id,
@@ -185,6 +194,7 @@ export function resolveModels(
       source: selected?.source ?? "inherit",
       params: snapshotParams,
       ...(steps !== undefined ? { steps } : {}),
+      stepsSource,
       requestOptions: normalized.requestOptions,
     };
   }

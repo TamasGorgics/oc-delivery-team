@@ -6,6 +6,7 @@ import { openDatabase } from "../../src/state/db";
 import { nextPhase, PHASES, type Phase } from "../../src/state/phases";
 import {
   REVIEW_MEMBERS,
+  deriveReviewGeneration,
   evaluateReviewBarrier,
   reviewAdvanceTarget,
   reviewArtifactPaths,
@@ -86,12 +87,13 @@ function wave(
   });
 }
 
-function barrier(root: string) {
+function barrier(root: string, generation?: number) {
   return evaluateReviewBarrier({
     rootDir: root,
     runId: RUN,
     profile,
     notes: [],
+    ...(generation === undefined ? {} : { generation }),
   });
 }
 
@@ -188,6 +190,39 @@ describe("review barrier", () => {
     expect(result.code).toBe("missing_artifact");
     expect(result.artifact).toBe("qa.md");
   });
+
+  test("propagates review freshness through member gates", () => {
+    const root = tempRoot();
+    writeArtifact(root, "qa.md", footer(["VERDICT: PASS"]));
+    writeArtifact(root, "adversary.md", footer(["BLOCKERS: 0"]));
+
+    const legacy = barrier(root, 1);
+    expect(legacy.ok).toBe(true);
+    expect(legacy.members.map((member) => member.freshness?.reason)).toEqual([
+      "legacy_unmarked",
+      "legacy_unmarked",
+    ]);
+
+    const stale = barrier(root, 2);
+    expect(stale.ok).toBe(false);
+    expect(stale.code).toBe("stale_review_artifact");
+    expect(stale.members.map((member) => member.code)).toEqual([
+      "stale_review_artifact",
+      "stale_review_artifact",
+    ]);
+    expect(stale.members.map((member) => member.freshness)).toEqual([
+      { expected: 2, found: null, stale: true, accepted: false, reason: "missing_generation" },
+      { expected: 2, found: null, stale: true, accepted: false, reason: "missing_generation" },
+    ]);
+    expect(stale.message).toContain("qa (qa.md)");
+    expect(stale.message).toContain("adversary (adversary.md)");
+
+    writeArtifact(root, "qa.md", footer(["VERDICT: PASS", "GENERATION: 2"]));
+    writeArtifact(root, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 2"]));
+    const fresh = barrier(root, 2);
+    expect(fresh.ok).toBe(true);
+    expect(fresh.members.map((member) => member.freshness?.reason)).toEqual(["current", "current"]);
+  });
 });
 
 describe("review wave status", () => {
@@ -216,6 +251,8 @@ describe("review wave status", () => {
       artifacts: {},
       generation: 1,
     });
+    expect(serializeReviewWave(disabled)).not.toHaveProperty("stale");
+    expect(serializeReviewWave(disabled)).not.toHaveProperty("stale_members");
 
     const outsideQa = wave(root, { phase: "brainstorm" });
     expect(outsideQa).toMatchObject({
@@ -299,6 +336,73 @@ describe("review wave status", () => {
     const none = wave(root, { transitions: [] });
     expect(none.generation).toBe(0);
     expect(none.started_at).toBeUndefined();
+  });
+
+  test("derives wave generation from qa entries and sequential generation per reviewing phase", () => {
+    const transitions = [
+      transition(1, "qa", "2026-01-01T01:00:00.000Z", "advance", "test"),
+      transition(2, "adversary", "2026-01-01T02:00:00.000Z", "advance", "qa"),
+      transition(3, "qa", "2026-01-01T03:00:00.000Z", "rewind", "docs"),
+      transition(4, "qa", "2026-01-01T04:00:00.000Z", "start"),
+    ];
+
+    expect(deriveReviewGeneration(transitions, "qa", "wave")).toBe(2);
+    expect(deriveReviewGeneration(transitions, "adversary", "wave")).toBe(2);
+    expect(deriveReviewGeneration(transitions, "qa", "sequential")).toBe(2);
+    expect(deriveReviewGeneration(transitions, "adversary", "sequential")).toBe(1);
+    expect(deriveReviewGeneration([], "qa", "wave")).toBe(0);
+    expect(deriveReviewGeneration([], "adversary", "sequential")).toBe(0);
+  });
+
+  test("surfaces stale state and member freshness in the review wave payload", () => {
+    const root = tempRoot();
+    const transitions = [
+      transition(1, "qa", "2026-01-01T01:00:00.000Z", "advance", "test"),
+      transition(2, "qa", "2026-01-01T03:00:00.000Z", "rewind", "docs"),
+    ];
+    writeArtifact(root, "qa.md", footer(["VERDICT: PASS", "GENERATION: 1"]));
+    writeArtifact(root, "adversary.md", footer(["BLOCKERS: 0"]));
+
+    const stale = wave(root, { transitions });
+    expect(stale).toMatchObject({
+      enabled: true,
+      active: true,
+      ready: false,
+      generation: 2,
+      stale: true,
+      stale_members: ["qa", "adversary"],
+    });
+    expect(stale.members[0]?.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      freshness: { expected: 2, found: 1, stale: true, accepted: false, reason: "generation_mismatch" },
+    });
+    expect(stale.members[1]?.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      freshness: { expected: 2, found: null, stale: true, accepted: false, reason: "missing_generation" },
+    });
+    expect(serializeReviewWave(stale)).toMatchObject({
+      stale: true,
+      stale_members: ["qa", "adversary"],
+      members: [
+        { gate: { freshness: { expected: 2, found: 1, stale: true } } },
+        { gate: { freshness: { expected: 2, found: null, stale: true } } },
+      ],
+    });
+
+    writeArtifact(root, "qa.md", footer(["VERDICT: PASS", "GENERATION: 2"]));
+    writeArtifact(root, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 2"]));
+    const fresh = wave(root, { transitions });
+    expect(fresh).toMatchObject({
+      enabled: true,
+      active: true,
+      ready: true,
+      generation: 2,
+      stale: false,
+      stale_members: [],
+    });
+    expect(fresh.members.map((member) => member.gate?.freshness?.reason)).toEqual(["current", "current"]);
   });
 
   test("serializes member gates, footers, loops, and disabled empty payloads consistently", () => {

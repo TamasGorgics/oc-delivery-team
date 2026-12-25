@@ -1,5 +1,15 @@
-import { isEarlierPhase, isPhase, isReviewPhaseDisabled, type Phase } from "../state/phases";
-import { REVIEW_MEMBERS, reviewArtifactPaths } from "../state/reviews";
+import { isEarlierPhase, isPhase, isReviewPhase, isReviewPhaseDisabled, type Phase } from "../state/phases";
+import {
+  archiveReviewArtifacts,
+  type ArchivedReviewArtifact,
+  type ReviewArchiveError,
+} from "../state/review-archive";
+import {
+  REVIEW_MEMBERS,
+  reviewArtifactPaths,
+  reviewRolesForPhaseEntry,
+  type ReviewMode,
+} from "../state/reviews";
 import {
   defineTeamTool,
   failure,
@@ -123,6 +133,38 @@ export function createRewindTool(runtime: ToolRuntime) {
         );
       }
 
+      let archived: ArchivedReviewArtifact[] = [];
+      let archiveErrors: ReviewArchiveError[] = [];
+      if (isReviewPhase(to)) {
+        const reviewMode: ReviewMode = enabled ? "wave" : "sequential";
+        const archiveRoles = reviewRolesForPhaseEntry(to, reviewMode, runtime.config.roles.disabled);
+        if (archiveRoles.length > 0) {
+          const enteredGeneration = services.runs.countPhaseEntries(run.id, to);
+          if (enteredGeneration >= 2) {
+            const archiveResult = archiveReviewArtifacts({
+              rootDir: runtime.config.rootDir,
+              runId: run.id,
+              roles: archiveRoles,
+              oldGeneration: enteredGeneration - 1,
+            });
+            archived = [...archiveResult.archived];
+            archiveErrors = [...archiveResult.errors];
+            for (const error of archiveErrors) {
+              runtime.trace.event(
+                "review.artifact.archive_error",
+                {
+                  role: error.role,
+                  artifact: error.artifact,
+                  message: error.message,
+                  generation: enteredGeneration - 1,
+                },
+                { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: to },
+              );
+            }
+          }
+        }
+      }
+
       return ok(
         {
           run: run.id,
@@ -133,6 +175,8 @@ export function createRewindTool(runtime: ToolRuntime) {
           remaining: Math.max(0, maxLoops - count),
           max_loops: maxLoops,
           ...(waveReentry ? { scope: "wave", review_generation: reviewGeneration } : {}),
+          ...(archived.length > 0 ? { archived: archived.map((entry) => entry.archive_path) } : {}),
+          ...(archiveErrors.length > 0 ? { archive_errors: archiveErrors } : {}),
         },
         waveReentry
           ? `Run ${run.id} rewound from ${run.phase} to qa and restarted the parallel review wave (generation ${reviewGeneration}). Loop ${count}/${maxLoops}; ${Math.max(0, maxLoops - count)} remaining. Both reviewers must overwrite their artifacts.`

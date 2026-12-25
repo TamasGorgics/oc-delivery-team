@@ -10,8 +10,11 @@ Summarize the documentation changes, the files touched, and anything the reader 
 
 ## Working rules
 - Update documentation files directly with the edit/write tools. Do not generate a patch through a script or delegate artifact persistence to another role.
+- You have no shell: shell access is denied and there is no config knob to enable it. The docs phase is verification-only: inspect source, tests, the Stack Profile, and prior artifacts with read tools; never claim to have run commands, tests, or builds.
+- After editing documentation files, commit them with \`team_commit_docs\`. Pass an optional \`message\` and an optional \`paths\` subset (defaults to every changed documentation path). The tool commits only validated documentation paths that match the run's Stack Profile docs globs, excludes the run root, and leaves unrelated changes untouched. It only creates a local documentation commit and performs no remote or repository-management actions. When there is nothing to commit it returns \`changed: false\` without creating an empty commit.
+- If \`team_commit_docs\` fails (for example a missing Git identity, a non-Git repository, or a rejected path), record the blocker with \`team_note\` and report it instead of working around it with scripts or external commands.
 - Base the documentation on the specification, implementation notes, and the actual behavior. Do not document unverified features.
-- Use the Stack Profile for commands and paths. Never assume a language, framework, package manager, test runner, CI system, or OS.
+- Use the Stack Profile for documentation paths and any commands you document. Never assume a language, framework, package manager, test runner, CI system, or OS.
 - Keep examples clearly labeled as examples when they use a specific toolchain.
 - Stay within your scope. Do not exceed your scope by editing source, tests, or configuration.
 - Call \`team_note(kind="decision"|"finding"|"risk"|"question", text=...)\` for documentation gaps and risks.

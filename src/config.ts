@@ -72,6 +72,7 @@ export interface DeliveryTeamConfig {
   readonly projectDir: string;
   readonly dbPath: string;
   readonly maxLoops: number;
+  readonly maxInfraRetries: number;
   readonly lessons: LessonsConfig;
   readonly models: ModelsConfig;
   readonly stack: StackConfig;
@@ -87,6 +88,7 @@ const TOP_LEVEL_KEYS = new Set([
   "root",
   "dbPath",
   "maxLoops",
+  "maxInfraRetries",
   "lessons",
   "models",
   "stack",
@@ -133,6 +135,7 @@ export function parseConfig(
     : path.resolve(dataBaseDir, configuredDbPath);
 
   const maxLoops = readPositiveInt(options.maxLoops, 3, "maxLoops", warnings);
+  const maxInfraRetries = readPositiveInt(options.maxInfraRetries, 3, "maxInfraRetries", warnings);
 
   const lessonsRaw = readObject(options.lessons, "lessons", warnings);
   warnUnknown(lessonsRaw, LESSONS_KEYS, "lessons", warnings);
@@ -200,6 +203,7 @@ export function parseConfig(
     projectDir,
     dbPath,
     maxLoops,
+    maxInfraRetries,
     lessons,
     models: parseModels(options.models, warnings),
     stack,

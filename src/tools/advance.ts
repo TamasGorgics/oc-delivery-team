@@ -1,6 +1,16 @@
 import { validatePhaseGate } from "../state/artifacts";
+import {
+  listPendingBackgroundJobs,
+  type BackgroundJob,
+} from "../state/background-jobs";
 import { isReviewPhase, isReviewPhaseDisabled, nextAdvanceTarget, type ReviewPhase } from "../state/phases";
+import {
+  archiveReviewArtifacts,
+  type ArchivedReviewArtifact,
+  type ReviewArchiveError,
+} from "../state/review-archive";
 import { writeRunReport } from "../state/report";
+import { stepBudgetsFromRoutes } from "../state/step-budgets";
 import { PromptRepository } from "../state/prompts";
 import {
   REVIEW_MEMBERS,
@@ -8,7 +18,10 @@ import {
   evaluateReviewBarrier,
   reviewAdvanceTarget,
   reviewArtifactPaths,
+  reviewGenerationPhase,
+  reviewRolesForPhaseEntry,
   serializeGateResult,
+  type ReviewMode,
 } from "../state/reviews";
 import { StackService } from "../stack/service";
 import { scanPromptProposals } from "../prompts/proposals";
@@ -58,6 +71,7 @@ export function createAdvanceTool(runtime: ToolRuntime) {
 
       const enabled = runtime.config.reviews.parallel;
       const disabledRoles = runtime.config.roles.disabled;
+      const reviewMode: ReviewMode = enabled ? "wave" : "sequential";
       const waveGate = enabled && run.phase === "qa";
       const targetPlan = waveGate
         ? { target: reviewAdvanceTarget(run.phase, true), skipped: [] as ReviewPhase[] }
@@ -67,13 +81,23 @@ export function createAdvanceTool(runtime: ToolRuntime) {
       if (!target) return failure(`Run ${run.id} has no next phase.`, "run_terminal");
 
       const profile = stackService(runtime).resolveForRun(run, false).profile;
+      let pendingJobs: BackgroundJob[] = [];
+      try {
+        pendingJobs = listPendingBackgroundJobs(services.runs, run.id);
+      } catch {
+        // Background job tracking is best-effort; missing events must not fail advance.
+      }
       const notes = services.runs.listNotes(run.id);
+      const gateReviewGeneration = isReviewPhase(run.phase)
+        ? services.runs.countPhaseEntries(run.id, reviewGenerationPhase(run.phase, reviewMode))
+        : undefined;
       const barrier = waveGate
         ? evaluateReviewBarrier({
             rootDir: runtime.config.rootDir,
             runId: run.id,
             profile,
             notes,
+            ...(gateReviewGeneration === undefined ? {} : { generation: gateReviewGeneration }),
           })
         : undefined;
       const gate = barrier ?? (isReviewPhaseDisabled(run.phase, disabledRoles) && isReviewPhase(run.phase)
@@ -84,6 +108,8 @@ export function createAdvanceTool(runtime: ToolRuntime) {
             runId: run.id,
             profile,
             notes,
+            pendingBackgroundJobs: pendingJobs,
+            ...(gateReviewGeneration === undefined ? {} : { reviewGeneration: gateReviewGeneration }),
           }));
 
       if (!gate.ok) {
@@ -125,6 +151,7 @@ export function createAdvanceTool(runtime: ToolRuntime) {
             artifact: gate.artifact,
             artifact_path: gate.artifactPath,
             footer: gate.footer?.values ?? {},
+            ...(gate.freshness ? { freshness: { ...gate.freshness } } : {}),
           },
         });
       }
@@ -151,6 +178,50 @@ export function createAdvanceTool(runtime: ToolRuntime) {
         { from: run.phase, to: target, duration_ms: durationMs },
         { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: target },
       );
+
+      if (target === "done" && pendingJobs.length > 0) {
+        runtime.trace.event(
+          "background_job.cleared",
+          {
+            scope: "run",
+            reason: "run_done",
+            shell_ids: pendingJobs.map((job) => job.shell_id),
+          },
+          { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: target },
+        );
+        pendingJobs = [];
+      }
+
+      let archived: ArchivedReviewArtifact[] = [];
+      let archiveErrors: ReviewArchiveError[] = [];
+      if (isReviewPhase(target)) {
+        const archiveRoles = reviewRolesForPhaseEntry(target, reviewMode, disabledRoles);
+        if (archiveRoles.length > 0) {
+          const enteredGeneration = services.runs.countPhaseEntries(run.id, target);
+          if (enteredGeneration >= 2) {
+            const archiveResult = archiveReviewArtifacts({
+              rootDir: runtime.config.rootDir,
+              runId: run.id,
+              roles: archiveRoles,
+              oldGeneration: enteredGeneration - 1,
+            });
+            archived = [...archiveResult.archived];
+            archiveErrors = [...archiveResult.errors];
+            for (const error of archiveErrors) {
+              runtime.trace.event(
+                "review.artifact.archive_error",
+                {
+                  role: error.role,
+                  artifact: error.artifact,
+                  message: error.message,
+                  generation: enteredGeneration - 1,
+                },
+                { runId: run.id, sessionId: identity.sessionId, agent: identity.agent, toolCallId: identity.toolCallId, phase: target },
+              );
+            }
+          }
+        }
+      }
 
       if (barrier) {
         runtime.trace.event(
@@ -214,10 +285,11 @@ export function createAdvanceTool(runtime: ToolRuntime) {
       }
 
       let reportPath: string | undefined;
-      if (target === "retro") {
+      if (target === "retro" || target === "done") {
         try {
+          const reportRun = services.runs.getRun(run.id) ?? { ...run, phase: target };
           reportPath = writeRunReport(runtime.config.rootDir, {
-            run: { ...run, phase: target },
+            run: reportRun,
             transitions: services.runs.getTransitions(run.id),
             loops: services.runs.getLoops(run.id),
             notes: services.runs.listNotes(run.id),
@@ -225,6 +297,9 @@ export function createAdvanceTool(runtime: ToolRuntime) {
             toolCalls: services.runs.listToolCalls(run.id),
             messages: services.runs.listMessages(run.id),
             sessions: services.runs.listSessionsForRun(run.id),
+            stepBudgets: stepBudgetsFromRoutes(services.runs.listRunModels(run.id)),
+            pendingLessons: services.lessons.list({ status: "proposed", sourceRun: run.id }),
+            pendingJobs,
             now,
           });
           runtime.trace.event(
@@ -250,6 +325,8 @@ export function createAdvanceTool(runtime: ToolRuntime) {
           duration_ms: durationMs,
           ...(skipped.length > 0 ? { skipped: [...skipped] } : {}),
           ...(reportPath ? { report_path: reportPath } : {}),
+          ...(archived.length > 0 ? { archived: archived.map((entry) => entry.archive_path) } : {}),
+          ...(archiveErrors.length > 0 ? { archive_errors: archiveErrors } : {}),
           terminal: target === "done",
         },
         target === "done"

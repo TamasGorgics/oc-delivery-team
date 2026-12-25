@@ -9,9 +9,10 @@ Cover each acceptance criterion with the evidence you observed, note gaps or reg
 
 <!-- team-footer -->
 VERDICT: PASS
+GENERATION: <n>
 <!-- /team-footer -->
 
-Use \`VERDICT: FAIL\` when a criterion is unmet or the evidence is insufficient.
+Set \`GENERATION\` to the current review generation: \`team_status.review_wave.generation\` in a review wave, or \`team_status.gate.freshness.expected\` in sequential mode. After a rewind, re-run the review and write the new generation. A missing marker is accepted only at generation 1; invalid or mismatched markers, and any missing marker from generation 2, fail with \`stale_review_artifact\`. Use \`VERDICT: FAIL\` when a criterion is unmet or the evidence is insufficient.
 
 ## Working rules
 - Use the Stack Profile for verification commands. Never assume a language, framework, package manager, test runner, CI system, or OS.

@@ -1,29 +1,43 @@
 import path from "node:path";
-import type { PluginContext } from "../compat";
-import type { RunRepository } from "../state/runs";
+import { roleIdFromAgent, type PluginContext } from "../compat";
+import { StackService } from "../stack/service";
+import {
+  commandMatchesTestCommand,
+  listPendingBackgroundJobs,
+  stackTestCommands,
+  type BackgroundJob,
+} from "../state/background-jobs";
+import type { RunRepository, RunRow } from "../state/runs";
 import type { ToolRuntime } from "../tools/runtime";
+import { emitInfrastructureFailure } from "./infra-failure";
 
 type SessionEventType =
   | "session.created"
   | "session.agent.selected"
   | "session.model.selected"
   | "session.step.ended"
+  | "session.shell.started"
+  | "session.shell.ended"
   | "session.execution.started"
   | "session.execution.succeeded"
   | "session.execution.failed"
   | "session.execution.interrupted"
-  | "session.idle";
+  | "session.deleted";
+// `session.idle` is deliberately not subscribed: it is a per-turn idle status
+// boundary, not session termination, and must not clear open background jobs.
 
 const SESSION_EVENT_TYPES: readonly SessionEventType[] = [
   "session.created",
   "session.agent.selected",
   "session.model.selected",
   "session.step.ended",
+  "session.shell.started",
+  "session.shell.ended",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
-  "session.idle",
+  "session.deleted",
 ];
 
 interface OpenCodeEventLike {
@@ -192,24 +206,57 @@ class SessionEventIngestor {
         this.onStepEnded(event, sessionId, session, data);
         break;
       }
+      case "session.shell.started": {
+        this.onShellStarted(event, sessionId, session, data);
+        break;
+      }
+      case "session.shell.ended": {
+        this.onShellEnded(sessionId, data);
+        break;
+      }
       case "session.execution.failed": {
-        const runId = this.runs.resolveBoundRun(sessionId)?.id;
+        const run = this.runs.resolveBoundRun(sessionId);
+        const runId = run?.id;
         const failure = record(data.error);
+        const message = stringValue(failure.message)
+          ?? (typeof data.error === "string" ? stringValue(data.error) : undefined)
+          ?? "Agent execution failed.";
         this.trace(
           "session.failed",
           {
             type: stringValue(failure.type) ?? "unknown",
-            message: stringValue(failure.message) ?? "Agent execution failed.",
+            message,
           },
           sessionId,
           runId,
         );
+        emitInfrastructureFailure(
+          this.runtime.trace,
+          data.error !== undefined && data.error !== null ? data.error : message,
+          {
+            runId,
+            sessionId,
+            agent: session.agent,
+            phase: run?.phase,
+          },
+        );
         break;
       }
-      case "session.idle": {
+      case "session.deleted": {
+        const run = this.runs.resolveBoundRun(sessionId);
+        const pending = run
+          ? this.safePendingJobs(run.id).filter((job) => job.session_id === sessionId)
+          : [];
         this.runs.endSession(sessionId, this.eventTime(event));
-        const runId = this.runs.resolveBoundRun(sessionId)?.id;
-        this.trace("session.ended", {}, sessionId, runId);
+        this.trace("session.ended", {}, sessionId, run?.id);
+        if (run && pending.length > 0) {
+          this.trace("background_job.cleared", {
+            scope: "session",
+            session_id: sessionId,
+            reason: "session_ended",
+            shell_ids: pending.map((job) => job.shell_id),
+          }, sessionId, run.id);
+        }
         break;
       }
       default:
@@ -273,6 +320,101 @@ class SessionEventIngestor {
       cost,
       at: this.eventTime(event),
     });
+  }
+
+  private onShellStarted(
+    event: OpenCodeEventLike,
+    sessionId: string,
+    session: { readonly agent: string | null },
+    data: Record<string, unknown>,
+  ): void {
+    const shell = record(data.shell);
+    const command = stringValue(shell.command) ?? stringValue(data.command) ?? stringValue(data.cmd);
+    const rawShellId = stringValue(shell.id)
+      ?? stringValue(data.shell_id)
+      ?? stringValue(data.shellID)
+      ?? stringValue(data.shellId)
+      ?? stringValue(data.id);
+    if (!command) return;
+    const shellId = rawShellId ?? `command:${command}`;
+    const run = this.runs.resolveBoundRun(sessionId);
+    if (!run) return;
+
+    const agent = session.agent ?? null;
+    const testerSession = roleIdFromAgent(agent) === "tester";
+    const matchedTestCommand = commandMatchesTestCommand(command, this.testCommandsFor(run));
+    if (!testerSession && !matchedTestCommand) return;
+
+    const cwd = stringValue(shell.cwd) ?? stringValue(data.cwd);
+    this.trace(
+      "background_job.started",
+      {
+        shell_id: shellId,
+        command,
+        ...(cwd ? { cwd } : {}),
+        ...(agent ? { agent } : {}),
+        tester_session: testerSession,
+        test_command: matchedTestCommand,
+        started_at: this.eventTime(event),
+      },
+      sessionId,
+      run.id,
+    );
+  }
+
+  private onShellEnded(
+    sessionId: string,
+    data: Record<string, unknown>,
+  ): void {
+    const shell = record(data.shell);
+    const command = stringValue(shell.command) ?? stringValue(data.command) ?? stringValue(data.cmd);
+    const rawShellId = stringValue(shell.id)
+      ?? stringValue(data.shell_id)
+      ?? stringValue(data.shellID)
+      ?? stringValue(data.shellId)
+      ?? stringValue(data.id);
+    const shellId = rawShellId ?? (command ? `command:${command}` : undefined);
+    if (!shellId) return;
+
+    const run = this.runs.resolveBoundRun(sessionId);
+    if (!run) return;
+    const pending = this.safePendingJobs(run.id);
+    if (!pending.some((job) => job.session_id === sessionId && job.shell_id === shellId)) return;
+
+    const status = stringValue(shell.status) ?? stringValue(data.status);
+    const exit = typeof shell.exit === "number" && Number.isFinite(shell.exit)
+      ? shell.exit
+      : undefined;
+    this.trace(
+      "background_job.ended",
+      {
+        shell_id: shellId,
+        ...(command ? { command } : {}),
+        ...(status ? { status } : {}),
+        ...(exit !== undefined ? { exit } : {}),
+      },
+      sessionId,
+      run.id,
+    );
+  }
+
+  private testCommandsFor(run: RunRow): readonly string[] {
+    const service = new StackService({
+      rootDir: this.runtime.config.rootDir,
+      projectDir: this.runtime.config.projectDir,
+      config: this.runtime.config.stack,
+      runs: this.runs,
+    });
+    return stackTestCommands(service.resolveForRun(run, false).profile);
+  }
+
+  private safePendingJobs(runId: string): BackgroundJob[] {
+    try {
+      return listPendingBackgroundJobs(this.runs, runId);
+    } catch {
+      // Background job tracking is best-effort; missing or unreadable events never block ingestion.
+      return [];
+    }
   }
 
   private modelFor(sessionId: string): string | undefined {

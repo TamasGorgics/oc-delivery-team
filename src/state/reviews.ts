@@ -27,6 +27,48 @@ export function isReviewRole(value: unknown): value is ReviewRole {
   return typeof value === "string" && (REVIEW_MEMBERS as readonly string[]).includes(value);
 }
 
+export type ReviewMode = "wave" | "sequential";
+
+/** Phase transition target that defines review generation for a role/mode. */
+export function reviewGenerationPhase(role: ReviewRole, mode: ReviewMode): ReviewRole {
+  return mode === "wave" ? "qa" : role;
+}
+
+/**
+ * Pure generation derivation from phase_transitions rows. Wave mode shares one
+ * generation per review wave (`qa` entries); sequential mode counts entries
+ * into the reviewing role's own phase. `start` rows never count.
+ */
+export function deriveReviewGeneration(
+  transitions: readonly PhaseTransitionRow[],
+  role: ReviewRole,
+  mode: ReviewMode,
+): number {
+  const phase = reviewGenerationPhase(role, mode);
+  return transitions.filter(
+    (transition) =>
+      transition.to_phase === phase
+      && (transition.kind === "advance" || transition.kind === "rewind"),
+  ).length;
+}
+
+/**
+ * Reviewer artifacts owned by a phase entry. Wave `qa` owns both enabled
+ * reviewers; sequential mode owns only the entered phase. Disabled reviewers
+ * never own artifacts to archive.
+ */
+export function reviewRolesForPhaseEntry(
+  phase: Phase,
+  mode: ReviewMode,
+  disabled: readonly string[] = [],
+): readonly ReviewRole[] {
+  if (!isReviewRole(phase) || disabled.includes(phase)) return [];
+  if (mode === "wave" && phase === "qa") {
+    return REVIEW_MEMBERS.filter((role) => !disabled.includes(role));
+  }
+  return [phase];
+}
+
 /**
  * A disabled review role has no registered agent, so its phase has no artifact
  * gate and advancing past it must not require `qa.md` or `adversary.md`.
@@ -55,6 +97,8 @@ export interface ReviewBarrierInput {
   readonly runId: string;
   readonly profile: StackProfile;
   readonly notes: readonly NoteLike[];
+  /** Wave generation shared by both review members. */
+  readonly generation?: number;
 }
 
 export interface ReviewBarrierResult extends GateResult {
@@ -92,6 +136,7 @@ function evaluateMember(role: ReviewRole, input: ReviewBarrierInput): GateMember
     runId: input.runId,
     profile: input.profile,
     notes: input.notes,
+    ...(input.generation === undefined ? {} : { reviewGeneration: input.generation }),
   });
   return {
     role,
@@ -101,6 +146,7 @@ function evaluateMember(role: ReviewRole, input: ReviewBarrierInput): GateMember
     artifact: result.artifact,
     artifact_path: result.artifactPath,
     ...(result.footer ? { footer: result.footer } : {}),
+    ...(result.freshness ? { freshness: result.freshness } : {}),
   };
 }
 
@@ -146,6 +192,9 @@ export interface ReviewWaveStatus {
   readonly artifacts: Readonly<Partial<Record<ReviewRole, string>>>;
   readonly started_at?: string;
   readonly generation: number;
+  /** Additive enabled-mode fields; the disabled payload shape stays unchanged. */
+  readonly stale?: boolean;
+  readonly stale_members?: readonly ReviewRole[];
 }
 
 export interface ReviewWaveStatusInput {
@@ -177,7 +226,7 @@ function reviewEntries(transitions: readonly PhaseTransitionRow[]): PhaseTransit
  */
 export function reviewWaveStatus(input: ReviewWaveStatusInput): ReviewWaveStatus {
   const entries = reviewEntries(input.transitions);
-  const generation = entries.length;
+  const generation = deriveReviewGeneration(input.transitions, "qa", "wave");
   const latestEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
   const active = input.enabled && input.run.status === "open" && input.run.phase === "qa";
 
@@ -200,6 +249,7 @@ export function reviewWaveStatus(input: ReviewWaveStatusInput): ReviewWaveStatus
         runId: input.run.id,
         profile: input.profile,
         notes: input.notes ?? [],
+        generation,
       })
     : undefined;
 
@@ -213,6 +263,10 @@ export function reviewWaveStatus(input: ReviewWaveStatusInput): ReviewWaveStatus
       ...(active && input.memberLoops?.[role] ? { loop: input.memberLoops[role] } : {}),
     };
   });
+  const staleMembers = (barrier?.members ?? [])
+    .filter((member) => member.freshness?.stale === true || member.code === "stale_review_artifact")
+    .map((member) => member.role)
+    .filter(isReviewRole);
 
   return {
     enabled: true,
@@ -223,6 +277,8 @@ export function reviewWaveStatus(input: ReviewWaveStatusInput): ReviewWaveStatus
     artifacts,
     ...(active && latestEntry ? { started_at: latestEntry.at } : {}),
     generation,
+    stale: staleMembers.length > 0,
+    stale_members: staleMembers,
   };
 }
 
@@ -245,6 +301,7 @@ function toGateResult(member: GateMemberResult): GateResult {
     artifact: member.artifact,
     artifactPath: member.artifact_path,
     ...(member.footer ? { footer: member.footer } : {}),
+    ...(member.freshness ? { freshness: member.freshness } : {}),
   };
 }
 
@@ -257,6 +314,7 @@ export function serializeGateResult(gate: GateResult): Record<string, unknown> {
     artifact: gate.artifact,
     artifact_path: gate.artifactPath,
     ...(gate.footer ? { footer: gate.footer.values } : {}),
+    ...(gate.freshness ? { freshness: { ...gate.freshness } } : {}),
     ...(gate.members ? { members: gate.members.map(serializeGateMemberResult) } : {}),
   };
 }
@@ -271,6 +329,7 @@ export function serializeGateMemberResult(member: GateMemberResult): Record<stri
     artifact: member.artifact,
     artifact_path: member.artifact_path,
     ...(member.footer ? { footer: member.footer.values } : {}),
+    ...(member.freshness ? { freshness: { ...member.freshness } } : {}),
   };
 }
 
@@ -291,5 +350,11 @@ export function serializeReviewWave(status: ReviewWaveStatus): Record<string, un
     artifacts: { ...status.artifacts },
     ...(status.started_at ? { started_at: status.started_at } : {}),
     generation: status.generation,
+    ...(status.enabled
+      ? {
+          stale: status.stale ?? false,
+          stale_members: [...(status.stale_members ?? [])],
+        }
+      : {}),
   };
 }

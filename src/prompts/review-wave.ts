@@ -14,18 +14,19 @@ export const REVIEW_WAVE_GUIDANCE: Partial<Record<RoleId, string>> = {
     "- Poll `team_status.review_wave.ready`. Retry only the failing member with `team_loop(role=...)`.",
     "- If the host serializes sessions or a reviewer fails to start, run the missing reviewer sequentially in the same `qa` phase.",
     "- Call `team_advance` only when `review_wave.ready` is true; it moves `qa -> docs`. Never use the `adversary` phase while enabled and never rewind to `adversary`.",
+    "- After a rewind to `qa`, require both reviewers to rewrite their artifacts with the new `GENERATION`; stale artifacts fail with `stale_review_artifact` and superseded copies are archived under the run's `archive/` directory.",
     "- On `ESCALATE_TO_HUMAN`, stop and ask the human.",
   ].join("\n"),
   qa: [
     "- You own only `qa.md`; `adversary` may run concurrently.",
     "- Do not read or write `adversary.md`, and do not call `team_advance`.",
-    "- Finish with `VERDICT: PASS|FAIL` and use `team_status.review_wave` to confirm your membership in the wave.",
+    "- Finish with `VERDICT: PASS|FAIL` and `GENERATION: <n>` matching `team_status.review_wave.generation`; use `team_status.review_wave` to confirm your membership in the wave.",
     "- Call `team_loop` normally; your `qa` identity infers the role.",
   ].join("\n"),
   adversary: [
     "- You own only `adversary.md`; run independently of QA.",
     "- Do not wait for or edit `qa.md`.",
-    "- Finish with an integer `BLOCKERS: 0` and list non-blocking findings too.",
+    "- Finish with an integer `BLOCKERS: 0`, `GENERATION: <n>` matching `team_status.review_wave.generation`, and list non-blocking findings too.",
     "- Never claim the wave passed; call `team_loop` normally and your `adversary` identity infers the role.",
   ].join("\n"),
   docs: [

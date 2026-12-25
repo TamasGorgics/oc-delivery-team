@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { StackProfile } from "../stack/profile";
 import { profileHasTestCommand } from "../stack/profile";
+import type { BackgroundJob } from "./background-jobs";
 import { runArtifactPath } from "./paths";
 import type { ArtifactPhase, Phase } from "./phases";
 
@@ -16,6 +17,26 @@ export interface FooterParseResult {
   readonly errors: readonly string[];
 }
 
+export type ReviewFreshnessReason =
+  | "current"
+  | "legacy_unmarked"
+  | "missing_generation"
+  | "generation_mismatch"
+  | "invalid_generation"
+  | "unevaluated";
+
+/**
+ * Derived freshness of a review artifact. `expected` is the generation derived
+ * from phase_transitions; `found` is the parsed `GENERATION` footer marker.
+ */
+export interface ReviewFreshness {
+  readonly expected: number;
+  readonly found: number | null;
+  readonly stale: boolean;
+  readonly accepted: boolean;
+  readonly reason: ReviewFreshnessReason;
+}
+
 export type GateCode =
   | "ok"
   | "missing_artifact"
@@ -28,7 +49,9 @@ export type GateCode =
   | "test_skipped_with_test_command"
   | "test_skipped_needs_justification"
   | "verdict_not_pass"
-  | "blockers";
+  | "blockers"
+  | "stale_review_artifact"
+  | "pending_background_jobs";
 
 export interface GateMemberResult {
   readonly role: string;
@@ -38,6 +61,7 @@ export interface GateMemberResult {
   readonly artifact: string;
   readonly artifact_path: string;
   readonly footer?: FooterParseResult;
+  readonly freshness?: ReviewFreshness;
 }
 
 export interface GateResult {
@@ -47,6 +71,7 @@ export interface GateResult {
   readonly artifact: string;
   readonly artifactPath: string;
   readonly footer?: FooterParseResult;
+  readonly freshness?: ReviewFreshness;
   /** Present when the gate is a multi-member review barrier. */
   readonly members?: readonly GateMemberResult[];
 }
@@ -110,13 +135,32 @@ export function parseInteger(value: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-export function validatePhaseGate(input: {
+export interface PhaseGateInput {
   readonly phase: Phase;
   readonly rootDir: string;
   readonly runId: string;
   readonly profile: StackProfile;
   readonly notes: readonly NoteLike[];
-}): GateResult {
+  /** Derived generation for review phases; omitted callers use legacy generation 1. */
+  readonly reviewGeneration?: number;
+  /** Open background jobs derived from ingested shell events; blocks the test gate. */
+  readonly pendingBackgroundJobs?: readonly BackgroundJob[];
+}
+
+export function validatePhaseGate(input: PhaseGateInput): GateResult {
+  const result = validatePhaseGateInternal(input);
+  return ensureTestFooterSchema(input.phase, result);
+}
+
+const TEST_FOOTER_SCHEMA =
+  "Required test-report.md footer schema: RESULT: PASS|FAIL|SKIPPED, COMMAND: <exact command from the Stack Profile>, EXIT: <integer exit code>.";
+
+function ensureTestFooterSchema(phase: Phase, result: GateResult): GateResult {
+  if (phase !== "test" || result.ok || result.message.includes(TEST_FOOTER_SCHEMA)) return result;
+  return { ...result, message: `${result.message} ${TEST_FOOTER_SCHEMA}` };
+}
+
+function validatePhaseGateInternal(input: PhaseGateInput): GateResult {
   if (input.phase === "done") {
     return {
       ok: true,
@@ -127,6 +171,24 @@ export function validatePhaseGate(input: {
     };
   }
 
+  if (input.phase === "test" && input.pendingBackgroundJobs && input.pendingBackgroundJobs.length > 0) {
+    const jobs = input.pendingBackgroundJobs;
+    const summary = jobs
+      .map((job) => `${job.command} (shell ${job.shell_id}, session ${job.session_id})`)
+      .join("; ");
+    const artifact = PHASE_ARTIFACTS.test;
+    return {
+      ok: false,
+      code: "pending_background_jobs",
+      message: `The test gate is blocked by pending background jobs (${jobs.length} open): ${summary}. Wait for them to finish or stop them, then rerun the Stack Profile test command in the foreground before leaving 'test'.`,
+      artifact,
+      artifactPath: runArtifactPath(input.rootDir, input.runId, artifact),
+    };
+  }
+
+  const reviewGate = input.phase === "qa" || input.phase === "adversary";
+  const expectedGeneration = input.reviewGeneration ?? 1;
+  const unevaluated = reviewGate ? { freshness: neutralFreshness(expectedGeneration) } : {};
   const artifact = PHASE_ARTIFACTS[input.phase];
   const artifactPath = runArtifactPath(input.rootDir, input.runId, artifact);
   let contents: string;
@@ -139,6 +201,7 @@ export function validatePhaseGate(input: {
       message: `Missing artifact ${artifact} at <run>/${artifact}. Write it before leaving '${input.phase}'.`,
       artifact,
       artifactPath,
+      ...unevaluated,
     };
   }
 
@@ -155,6 +218,7 @@ export function validatePhaseGate(input: {
       artifact,
       artifactPath,
       footer,
+      ...unevaluated,
     };
   }
   if (!footer.atEnd) {
@@ -165,6 +229,7 @@ export function validatePhaseGate(input: {
       artifact,
       artifactPath,
       footer,
+      ...unevaluated,
     };
   }
   if (footer.errors.length > 0) {
@@ -175,6 +240,7 @@ export function validatePhaseGate(input: {
       artifact,
       artifactPath,
       footer,
+      ...unevaluated,
     };
   }
 
@@ -184,9 +250,11 @@ export function validatePhaseGate(input: {
     case "test":
       return validateTest(footer, artifact, artifactPath, input.profile, input.notes);
     case "qa":
-      return validateExact(footer, artifact, artifactPath, "VERDICT", "PASS", "verdict_not_pass");
+      return validateReviewGate(footer, artifact, artifactPath, expectedGeneration, () =>
+        validateExact(footer, artifact, artifactPath, "VERDICT", "PASS", "verdict_not_pass"));
     case "adversary":
-      return validateBlockers(footer, artifact, artifactPath);
+      return validateReviewGate(footer, artifact, artifactPath, expectedGeneration, () =>
+        validateBlockers(footer, artifact, artifactPath));
     case "brainstorm":
     case "plan":
     case "implement":
@@ -202,6 +270,105 @@ export function artifactNameForPhase(phase: Phase): string | undefined {
 
 export function needsFooter(phase: Phase): boolean {
   return phase === "spec" || phase === "test" || phase === "qa" || phase === "adversary";
+}
+
+function neutralFreshness(expected: number): ReviewFreshness {
+  return { expected, found: null, stale: false, accepted: false, reason: "unevaluated" };
+}
+
+function validateReviewGate(
+  footer: FooterParseResult,
+  artifact: string,
+  artifactPath: string,
+  expectedGeneration: number,
+  validateContent: () => GateResult,
+): GateResult {
+  const raw = footer.values.GENERATION;
+  let freshness: ReviewFreshness;
+  if (raw === undefined) {
+    if (expectedGeneration <= 1) {
+      freshness = {
+        expected: expectedGeneration,
+        found: null,
+        stale: false,
+        accepted: true,
+        reason: "legacy_unmarked",
+      };
+    } else {
+      return staleReviewGate(
+        footer,
+        artifact,
+        artifactPath,
+        {
+          expected: expectedGeneration,
+          found: null,
+          stale: true,
+          accepted: false,
+          reason: "missing_generation",
+        },
+        `${artifact} is stale for review generation ${expectedGeneration}: no GENERATION marker was found (expected GENERATION: ${expectedGeneration}). Re-run the review and write GENERATION: ${expectedGeneration} in the footer.`,
+      );
+    }
+  } else {
+    const found = parseInteger(raw);
+    if (found === undefined) {
+      return staleReviewGate(
+        footer,
+        artifact,
+        artifactPath,
+        {
+          expected: expectedGeneration,
+          found: null,
+          stale: true,
+          accepted: false,
+          reason: "invalid_generation",
+        },
+        `${artifact} is stale for review generation ${expectedGeneration}: found invalid GENERATION value ${JSON.stringify(raw)} (expected GENERATION: ${expectedGeneration}). Re-run the review and write GENERATION: ${expectedGeneration} in the footer.`,
+      );
+    }
+    if (found !== expectedGeneration) {
+      return staleReviewGate(
+        footer,
+        artifact,
+        artifactPath,
+        {
+          expected: expectedGeneration,
+          found,
+          stale: true,
+          accepted: false,
+          reason: "generation_mismatch",
+        },
+        `${artifact} is stale for review generation ${expectedGeneration}: found GENERATION: ${found} (expected GENERATION: ${expectedGeneration}). Re-run the review and write GENERATION: ${expectedGeneration} in the footer.`,
+      );
+    }
+    freshness = {
+      expected: expectedGeneration,
+      found,
+      stale: false,
+      accepted: true,
+      reason: "current",
+    };
+  }
+
+  return { ...validateContent(), freshness };
+}
+
+function staleReviewGate(
+  footer: FooterParseResult,
+  artifact: string,
+  artifactPath: string,
+  freshness: ReviewFreshness,
+  message: string,
+): GateResult {
+  return {
+    ok: false,
+    code: "stale_review_artifact",
+    message,
+    artifact,
+    artifactPath,
+    footer,
+    freshness,
+  };
 }
 
 function validateSpec(
@@ -379,9 +546,9 @@ function expectedFooter(phase: Phase): string {
     case "test":
       return "RESULT: PASS, COMMAND: <command>, and EXIT: 0 (or a justified RESULT: SKIPPED)";
     case "qa":
-      return "VERDICT: PASS";
+      return "VERDICT: PASS and GENERATION: <n>";
     case "adversary":
-      return "BLOCKERS: 0";
+      return "BLOCKERS: 0 and GENERATION: <n>";
     default:
       return "the required keys";
   }

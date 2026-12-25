@@ -27,10 +27,10 @@ describe("role definitions", () => {
     expect(ROLE_BY_ID["team-lead"].maxSteps).toBeUndefined();
     expect(ROLE_BY_ID.researcher).toMatchObject({ tier: "fast", maxSteps: 40, artifacts: ["brainstorm.md"] });
     expect(ROLE_BY_ID.spec).toMatchObject({ tier: "reasoning", maxSteps: 40, artifacts: ["spec.md", "plan.md"] });
-    expect(ROLE_BY_ID.developer).toMatchObject({ tier: "coding", maxSteps: 80, writesSource: true });
+    expect(ROLE_BY_ID.developer).toMatchObject({ tier: "coding", maxSteps: 100, writesSource: true });
     expect(ROLE_BY_ID.tester).toMatchObject({ tier: "coding", maxSteps: 50, writeScope: "tests" });
     expect(ROLE_BY_ID.qa).toMatchObject({ tier: "coding", maxSteps: 40, readOnly: false });
-    expect(ROLE_BY_ID.adversary).toMatchObject({ tier: "reasoning", maxSteps: 60 });
+    expect(ROLE_BY_ID.adversary).toMatchObject({ tier: "reasoning", maxSteps: 80 });
     expect(ROLE_BY_ID.docs).toMatchObject({ tier: "fast", maxSteps: 40, writeScope: "docs" });
     expect(ROLE_BY_ID.retro).toMatchObject({ tier: "reasoning", maxSteps: 40, writeScope: "root" });
     expect(ROLE_IDS.every((id) => ROLE_BY_ID[id].promptId === id)).toBe(true);
@@ -90,20 +90,24 @@ describe("role definitions", () => {
     expect(rolePermissionRules(ROLE_BY_ID["team-lead"], "/project/.team")).toEqual([
       { action: "edit", resource: "*", effect: "deny" },
       { action: "shell", resource: "*", effect: "deny" },
+      { action: "team_commit_docs", resource: "*", effect: "deny" },
     ]);
     expect(rolePermissionRules(ROLE_BY_ID.spec, "/project/.team")).toEqual([
       { action: "edit", resource: "*", effect: "deny" },
       { action: "edit", resource: "/project/.team/**", effect: "allow" },
       { action: "edit", resource: ".team/**", effect: "allow" },
       { action: "shell", resource: "*", effect: "deny" },
+      { action: "team_commit_docs", resource: "*", effect: "deny" },
     ]);
     expect(rolePermissionRules(ROLE_BY_ID.developer, "/project/.team")).toEqual([
       { action: "edit", resource: "*", effect: "allow" },
       { action: "shell", resource: "*", effect: "allow" },
+      { action: "team_commit_docs", resource: "*", effect: "deny" },
     ]);
     expect(rolePermissionRules(ROLE_BY_ID.docs, "/project/.team")).toEqual([
       { action: "edit", resource: "*", effect: "allow" },
       { action: "shell", resource: "*", effect: "deny" },
+      { action: "team_commit_docs", resource: "*", effect: "allow" },
     ]);
   });
 });

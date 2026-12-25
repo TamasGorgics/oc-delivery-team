@@ -14,7 +14,7 @@ git diff --check
 git status --short
 ```
 
-The full test suite includes the prompt-neutrality lint, gate, state, migration, learning-loop, worktree, and eval coverage. The working tree must be clean before tagging. GitHub Actions CI runs the same checks on push to main and pull requests: install, typecheck, tests, prompt-neutrality tests, and package-content verification. Run the commands locally as well and record the results before release.
+The full test suite includes the prompt-neutrality lint, gate, state, migration, learning-loop, worktree, and eval coverage. The working tree must be clean before tagging. GitHub Actions CI runs install, typecheck, tests, prompt-neutrality tests, and package-content verification on push to main, pull requests, and manual dispatch (the local `git diff --check` and `git status --short` checks are additional). Run the commands locally as well and record the results before release.
 
 ## 2. Package manifest
 
@@ -27,7 +27,7 @@ Confirm the tarball contains only:
 - `package.json`, `README.md`, `LICENSE`, `CHANGELOG.md`
 - `src/`
 - `evals/`
-- `docs/`
+- the published docs allowlist: `docs/api-notes.md`, `docs/architecture.md`, `docs/release.md`
 
 Confirm it does not contain `test/`, `.opencode/`, `.team/`, `node_modules/`, `docs/SPEC.md`, `docs/ROADMAP.md`, or `bun.lock`. Confirm no database, secret, or local configuration file is present.
 

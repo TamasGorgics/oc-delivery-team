@@ -1,17 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import deliveryTeam from "../../src/index";
 import { openDatabase } from "../../src/state/db";
 import {
+  CONTAINMENT_SIMILARITY_THRESHOLD,
   DUPLICATE_SIMILARITY_THRESHOLD,
   LessonsRepository,
   MAX_LESSONS_PER_RUN,
+  NEAR_MATCH_SIMILARITY_THRESHOLD,
+  assessLessonSimilarity,
+  lessonContainment,
   lessonSimilarity,
   normalizeLessonStack,
   validateLessonText,
 } from "../../src/state/lessons";
+import { RunRepository } from "../../src/state/runs";
 import { createFakeContext, type FakeContextHarness } from "../fakes/ctx";
 
 interface Harness {
@@ -122,6 +127,37 @@ describe("lesson validation", () => {
       "Record a decision note after the human approves the specification.",
     )).toBeLessThan(DUPLICATE_SIMILARITY_THRESHOLD);
   });
+
+  test("applies Jaccard 0.8 boundary and containment rule separately", () => {
+    const longLesson = "Use the Stack Profile commands before running tests and record exit codes.";
+    const shortLesson = "Use the Stack Profile commands before running tests.";
+
+    // Exact Jaccard 0.8 boundary (4 shared tokens, union of 5).
+    expect(lessonSimilarity("alpha beta gamma delta epsilon", "alpha beta gamma delta")).toBeCloseTo(0.8, 10);
+    expect(assessLessonSimilarity("alpha beta gamma delta epsilon", "alpha beta gamma delta")).toMatchObject({
+      duplicate: true,
+      reason: "jaccard",
+    });
+
+    // Jaccard drops below 0.8 once the existing guidance is extended, while
+    // containment stays at 1.0 and still rejects the proposal.
+    expect(lessonSimilarity(longLesson, shortLesson)).toBeLessThan(DUPLICATE_SIMILARITY_THRESHOLD);
+    expect(lessonContainment(longLesson, shortLesson)).toBeGreaterThanOrEqual(
+      CONTAINMENT_SIMILARITY_THRESHOLD,
+    );
+    expect(assessLessonSimilarity(longLesson, shortLesson)).toMatchObject({
+      duplicate: true,
+      reason: "containment",
+    });
+
+    const unrelated = assessLessonSimilarity(
+      "alpha beta gamma delta epsilon zeta",
+      "alpha beta gamma theta iota kappa",
+    );
+    expect(unrelated.duplicate).toBe(false);
+    expect(unrelated.jaccard).toBeLessThan(DUPLICATE_SIMILARITY_THRESHOLD);
+    expect(unrelated.containment).toBeLessThan(CONTAINMENT_SIMILARITY_THRESHOLD);
+  });
 });
 
 describe("lesson repository", () => {
@@ -155,6 +191,74 @@ describe("lesson repository", () => {
     });
 
     expect(result).toEqual({ id: 1, duplicate: undefined });
+  });
+
+  test("scopes duplicate candidates to the same role plus wildcard lessons", async () => {
+    const harness = await setup();
+    const developerText = "Use the Stack Profile commands before running tests.";
+    const wildcardText = "Record evidence paths for every recurring delivery failure.";
+    const qaText = "Verify the release candidate with the documented acceptance checklist.";
+
+    const result = await withLessons(harness, (lessons) => {
+      const developerId = lessons.insert({ role: "developer", text: developerText, stackTag: "*" });
+      const wildcardId = lessons.insert({ role: "*", text: wildcardText, stackTag: "*" });
+      const qaId = lessons.insert({ role: "qa", text: qaText, stackTag: "*" });
+      return {
+        developerId,
+        wildcardId,
+        qaId,
+        sameRole: lessons.findDuplicate("developer", developerText)?.id,
+        crossRole: lessons.findDuplicate("qa", developerText)?.id,
+        wildcardForDeveloper: lessons.findDuplicate("developer", wildcardText)?.id,
+        wildcardForQa: lessons.findDuplicate("qa", wildcardText)?.id,
+        qaForDeveloper: lessons.findDuplicate("developer", qaText)?.id,
+      };
+    });
+
+    expect(result).toEqual({
+      developerId: 1,
+      wildcardId: 2,
+      qaId: 3,
+      sameRole: 1,
+      crossRole: undefined,
+      wildcardForDeveloper: 2,
+      wildcardForQa: 2,
+      qaForDeveloper: undefined,
+    });
+  });
+
+  test("expands candidate scanning across non-rejected statuses and beyond small FTS windows", async () => {
+    const harness = await setup();
+    const targetText = "Run the release verification checklist before merging each change.";
+    const wildcardText = "Keep the deployment notes current for every release change.";
+
+    const result = await withLessons(harness, (lessons) => {
+      for (let index = 0; index < 35; index += 1) {
+        const id = lessons.insert({
+          role: "developer",
+          text: `Run filler ${index} checks before merging change ${index}.`,
+          stackTag: "*",
+        });
+        lessons.setStatus(id, index % 2 === 0 ? "approved" : "retired");
+      }
+      const matchingId = lessons.insert({ role: "developer", text: targetText, stackTag: "*" });
+      lessons.setStatus(matchingId, "retired");
+      const wildcardId = lessons.insert({ role: "*", text: wildcardText, stackTag: "*" });
+      lessons.setStatus(wildcardId, "approved");
+      return {
+        matchingId,
+        wildcardId,
+        retiredDuplicate: lessons.findDuplicate("developer", targetText)?.id,
+        approvedWildcardDuplicate: lessons.findDuplicate("developer", wildcardText)?.id,
+      };
+    });
+
+    expect(result).toEqual({
+      matchingId: 36,
+      wildcardId: 37,
+      retiredDuplicate: 36,
+      approvedWildcardDuplicate: 37,
+    });
   });
 
   test("ranks approved lessons by FTS, then fills with the role and stack scoped fallback", async () => {
@@ -293,6 +397,8 @@ describe("team_lesson_propose", () => {
       stack: "TypeScript",
     }, { sessionID: "session-1", agent: "retro", id: "call-propose" });
 
+    expect(result.review_hint).toContain("human");
+    expect(result.review_hint).toContain("team lessons review");
     expect(result).toMatchObject({
       ok: true,
       run: runId,
@@ -346,8 +452,100 @@ describe("team_lesson_propose", () => {
       code: "duplicate_lesson",
       existing_id: first.lesson_id,
       existing_status: "proposed",
+      matched_lesson_id: first.lesson_id,
+      matched_lesson_status: "proposed",
+      matched_lesson_role: "*",
+      reason: "jaccard",
+      similarity_threshold: DUPLICATE_SIMILARITY_THRESHOLD,
     });
+    expect(duplicate.score).toBeGreaterThanOrEqual(DUPLICATE_SIMILARITY_THRESHOLD);
     expect(await withLessons(harness, (lessons) => lessons.list())).toHaveLength(1);
+  });
+
+  test("detects containment duplicates and returns rich duplicate_lesson details", async () => {
+    const harness = await setup();
+    await call(harness, "team_start", { title: "Containment duplicate run" });
+    const longText = "Use the Stack Profile commands before running tests and record exit codes.";
+    const shortText = "Use the Stack Profile commands before running tests.";
+    const first = await call(harness, "team_lesson_propose", {
+      role: "developer",
+      text: longText,
+    });
+    expect(first).toMatchObject({ ok: true, status: "proposed" });
+
+    const duplicate = await call(harness, "team_lesson_propose", {
+      role: "developer",
+      text: shortText,
+    });
+    expect(duplicate).toMatchObject({
+      ok: false,
+      code: "duplicate_lesson",
+      existing_id: first.lesson_id,
+      existing_status: "proposed",
+      matched_lesson_id: first.lesson_id,
+      matched_lesson_status: "proposed",
+      matched_lesson_role: "developer",
+      reason: "containment",
+      similarity_threshold: DUPLICATE_SIMILARITY_THRESHOLD,
+    });
+    expect(duplicate.score).toBeGreaterThanOrEqual(CONTAINMENT_SIMILARITY_THRESHOLD);
+    expect(duplicate.jaccard).toBeLessThan(DUPLICATE_SIMILARITY_THRESHOLD);
+    expect(duplicate.containment).toBeGreaterThanOrEqual(CONTAINMENT_SIMILARITY_THRESHOLD);
+    expect(duplicate.error).toContain("containment");
+    expect(await withLessons(harness, (lessons) => lessons.list())).toHaveLength(1);
+  });
+
+  test("detects duplicates against wildcard lessons when proposing for a role", async () => {
+    const harness = await setup();
+    await call(harness, "team_start", { title: "Wildcard duplicate run" });
+    const wildcardText = "Record evidence paths for every recurring delivery failure.";
+    const first = await call(harness, "team_lesson_propose", {
+      role: "*",
+      text: wildcardText,
+    });
+    expect(first).toMatchObject({ ok: true, status: "proposed" });
+
+    const duplicate = await call(harness, "team_lesson_propose", {
+      role: "qa",
+      text: wildcardText,
+    });
+    expect(duplicate).toMatchObject({
+      ok: false,
+      code: "duplicate_lesson",
+      existing_id: first.lesson_id,
+      matched_lesson_id: first.lesson_id,
+      matched_lesson_role: "*",
+    });
+  });
+
+  test("returns non-blocking near-match hints in the propose response", async () => {
+    const harness = await setup();
+    await call(harness, "team_start", { title: "Near match run" });
+    const existingText = "Use the Stack Profile commands before running tests and record exit codes.";
+    const existing = await call(harness, "team_lesson_propose", {
+      role: "developer",
+      text: existingText,
+    });
+    expect(existing).toMatchObject({ ok: true, status: "proposed" });
+    expect(existing.near_matches).toEqual([]);
+
+    const relatedText = "Use the Stack Profile commands after updating stack docs.";
+    const related = await call(harness, "team_lesson_propose", {
+      role: "developer",
+      text: relatedText,
+    });
+    expect(related.ok).toBe(true);
+    expect(related.status).toBe("proposed");
+    expect(related.near_matches).toHaveLength(1);
+    expect(related.near_matches[0]).toMatchObject({
+      id: existing.lesson_id,
+      lesson_id: existing.lesson_id,
+      role: "developer",
+      status: "proposed",
+      text: existingText,
+    });
+    expect(related.near_matches[0].score).toBeGreaterThanOrEqual(NEAR_MATCH_SIMILARITY_THRESHOLD);
+    expect(await withLessons(harness, (lessons) => lessons.list())).toHaveLength(2);
   });
 
   test("enforces the per-run proposal cap", async () => {
@@ -404,6 +602,72 @@ describe("team_lesson_propose", () => {
     const harness = await setup();
     const names = [...harness.fake.state.tools.keys()];
     expect(names).toContain("team_lesson_propose");
-    expect(names.filter((name) => /approve|reject|retire/.test(name))).toEqual([]);
+    expect(names.filter((name) => /lesson/.test(name))).toEqual(["team_lesson_propose"]);
+    expect(names.filter((name) => /approve|reject|retire|review/.test(name))).toEqual([]);
+  });
+
+  test("includes the human-review hint in the propose response content", async () => {
+    const harness = await setup();
+    await call(harness, "team_start", { title: "Review hint run" });
+    const raw = await harness.fake.invokeTool("team_lesson_propose", {
+      role: "*",
+      text: "Use the Stack Profile commands before running tests.",
+    }, { sessionID: "session-1", agent: "retro", id: "call-hint" });
+    const text = Array.isArray(raw.content)
+      ? raw.content
+        .filter((part): part is { type: "text"; text: string } =>
+          typeof part === "object" && part !== null && (part as any).type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      : "";
+    expect(text).toContain("human must review");
+    expect(text).toContain("team lessons review");
+    expect(text).toContain("team lessons approve");
+  });
+
+  test("refreshes report.md pending lesson approvals when the run reaches retro and done", async () => {
+    const harness = await setup();
+    const runId = "run-report-lessons";
+    const { db } = await openDatabase(path.join(harness.rootDir, "team.db"));
+    try {
+      const runs = new RunRepository(db);
+      runs.createRun({
+        id: runId,
+        title: "Report lesson approvals",
+        sessionId: "session-1",
+        projectDir: harness.projectDir,
+        phase: "docs",
+      });
+      runs.bindSession("session-1", runId, "team-lead");
+    } finally {
+      db.close();
+    }
+
+    const runDirectory = path.join(harness.rootDir, "runs", runId);
+    mkdirSync(runDirectory, { recursive: true });
+    writeFileSync(path.join(runDirectory, "docs.md"), "# Docs\n", "utf8");
+
+    const toRetro = await call(harness, "team_advance", {}, { sessionID: "session-1", agent: "team-lead" });
+    expect(toRetro).toMatchObject({ ok: true, from: "docs", to: "retro" });
+    expect(toRetro.report_path).toBe(path.join(runDirectory, "report.md"));
+    const retroReport = readFileSync(path.join(runDirectory, "report.md"), "utf8");
+    expect(retroReport).toContain("## Pending Lesson Approvals");
+    expect(retroReport).toContain("Pending approvals: 0.");
+
+    const proposed = await call(harness, "team_lesson_propose", {
+      role: "developer",
+      text: "Record verification evidence before closing each delivery run.",
+    }, { sessionID: "session-1", agent: "retro", id: "call-propose" });
+    expect(proposed.ok).toBe(true);
+    const lessonId = proposed.lesson_id as number;
+
+    writeFileSync(path.join(runDirectory, "retro.md"), "# Retro\n", "utf8");
+    const done = await call(harness, "team_advance", {}, { sessionID: "session-1", agent: "team-lead" });
+    expect(done).toMatchObject({ ok: true, from: "retro", to: "done", terminal: true });
+    expect(done.report_path).toBe(path.join(runDirectory, "report.md"));
+    const finalReport = readFileSync(path.join(runDirectory, "report.md"), "utf8");
+    expect(finalReport).toContain("## Pending Lesson Approvals");
+    expect(finalReport).toContain(`Pending approvals: 1 (IDs: ${lessonId}).`);
+    expect(finalReport).toContain(`- #${lessonId} [developer] Record verification evidence before closing each delivery run.`);
   });
 });

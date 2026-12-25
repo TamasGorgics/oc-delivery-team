@@ -10,6 +10,43 @@ export const MIN_LESSON_CHARS = 20;
 export const MAX_LESSON_CHARS = 300;
 export const MAX_LESSONS_PER_RUN = 10;
 export const DUPLICATE_SIMILARITY_THRESHOLD = 0.8;
+/**
+ * A candidate also duplicates new guidance when the smaller token set is
+ * almost entirely contained in the larger one. This catches a lesson that
+ * extends an existing lesson with one extra clause: Jaccard drops below 0.8
+ * as the union grows, while the original guidance is still fully repeated.
+ */
+export const CONTAINMENT_SIMILARITY_THRESHOLD = 0.8;
+/** Ignore degenerate 1-2 token containment matches such as "Use bun". */
+export const MIN_CONTAINMENT_TOKENS = 3;
+/** Soft, non-blocking hint threshold for related-but-not-duplicate lessons. */
+export const NEAR_MATCH_SIMILARITY_THRESHOLD = 0.5;
+export const MAX_NEAR_MATCHES = 3;
+
+export type LessonSimilarityReason = "jaccard" | "containment";
+
+export interface LessonSimilarityAssessment {
+  readonly jaccard: number;
+  readonly containment: number;
+  readonly duplicate: boolean;
+  readonly score: number;
+  readonly reason?: LessonSimilarityReason;
+}
+
+export interface LessonSimilarityMatch {
+  readonly lesson: LessonRow;
+  readonly score: number;
+  readonly jaccard: number;
+  readonly containment: number;
+  readonly reason: LessonSimilarityReason;
+}
+
+export interface LessonNearMatch {
+  readonly lesson: LessonRow;
+  readonly score: number;
+  readonly jaccard: number;
+  readonly containment: number;
+}
 
 export interface LessonRow {
   readonly id: number;
@@ -35,6 +72,7 @@ export interface InsertLessonInput {
 export interface LessonListFilter {
   readonly status?: LessonStatus;
   readonly role?: LessonRole;
+  readonly sourceRun?: string;
   readonly limit?: number;
 }
 
@@ -216,6 +254,51 @@ export function lessonSimilarity(left: string, right: string): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+/**
+ * Containment coefficient: overlap divided by the smaller token set. Returns 0
+ * when either side has no content tokens.
+ */
+export function lessonContainment(left: string, right: string): number {
+  const leftTokens = new Set(lessonTokens(left));
+  const rightTokens = new Set(lessonTokens(right));
+  if (leftTokens.size === 0 || rightTokens.size === 0) return 0;
+  let intersection = 0;
+  for (const token of leftTokens) {
+    if (rightTokens.has(token)) intersection += 1;
+  }
+  return intersection / Math.min(leftTokens.size, rightTokens.size);
+}
+
+/**
+ * Combine Jaccard and containment rules into one duplicate decision.
+ * Jaccard is checked first; a containment match requires enough shared tokens
+ * so very short generic lessons do not swallow longer unrelated ones.
+ */
+export function assessLessonSimilarity(left: string, right: string): LessonSimilarityAssessment {
+  const leftTokens = new Set(lessonTokens(left));
+  const rightTokens = new Set(lessonTokens(right));
+  let intersection = 0;
+  for (const token of leftTokens) {
+    if (rightTokens.has(token)) intersection += 1;
+  }
+  const union = leftTokens.size + rightTokens.size - intersection;
+  const identicalEmpty = leftTokens.size === 0
+    && rightTokens.size === 0
+    && left.trim().length > 0
+    && left.trim().toLowerCase() === right.trim().toLowerCase();
+  const jaccard = union === 0 ? (identicalEmpty ? 1 : 0) : intersection / union;
+  const minSize = Math.min(leftTokens.size, rightTokens.size);
+  const containment = minSize === 0 ? 0 : intersection / minSize;
+
+  if (jaccard >= DUPLICATE_SIMILARITY_THRESHOLD) {
+    return { jaccard, containment, duplicate: true, score: jaccard, reason: "jaccard" };
+  }
+  if (minSize >= MIN_CONTAINMENT_TOKENS && containment >= CONTAINMENT_SIMILARITY_THRESHOLD) {
+    return { jaccard, containment, duplicate: true, score: containment, reason: "containment" };
+  }
+  return { jaccard, containment, duplicate: false, score: Math.max(jaccard, containment) };
+}
+
 export class LessonsRepository {
   constructor(
     private readonly db: TeamDatabase,
@@ -252,6 +335,10 @@ export class LessonsRepository {
       clauses.push("role = ?");
       params.push(filter.role);
     }
+    if (filter.sourceRun !== undefined) {
+      clauses.push("source_run = ?");
+      params.push(filter.sourceRun);
+    }
     const limit = filter.limit === undefined
       ? ""
       : ` LIMIT ${Math.max(1, Math.floor(filter.limit))}`;
@@ -261,19 +348,61 @@ export class LessonsRepository {
     );
   }
 
-  findDuplicate(role: LessonRole, text: string): LessonRow | undefined {
-    const candidates = this.duplicateCandidates(role, text);
-    let best: LessonRow | undefined;
-    let bestScore = 0;
-    for (const row of candidates) {
-      const score = lessonSimilarity(text, row.text);
-      if (score < DUPLICATE_SIMILARITY_THRESHOLD) continue;
-      if (score > bestScore || (score === bestScore && (!best || row.id < best.id))) {
-        best = row;
-        bestScore = score;
+  /**
+   * Return the best duplicate candidate matching either the Jaccard rule or
+   * the containment rule. Includes the matched lesson, scores, and rule reason
+   * so tool responses can explain why the proposal was blocked.
+   */
+  findDuplicateMatch(role: LessonRole, text: string): LessonSimilarityMatch | undefined {
+    let best: LessonSimilarityMatch | undefined;
+    for (const row of this.duplicateCandidates(role)) {
+      const assessment = assessLessonSimilarity(text, row.text);
+      if (!assessment.duplicate || assessment.reason === undefined) continue;
+      const candidate: LessonSimilarityMatch = {
+        lesson: row,
+        score: assessment.score,
+        jaccard: assessment.jaccard,
+        containment: assessment.containment,
+        reason: assessment.reason,
+      };
+      if (
+        !best
+        || candidate.score > best.score
+        || (candidate.score === best.score && candidate.lesson.id < best.lesson.id)
+      ) {
+        best = candidate;
       }
     }
     return best;
+  }
+
+  findDuplicate(role: LessonRole, text: string): LessonRow | undefined {
+    return this.findDuplicateMatch(role, text)?.lesson;
+  }
+
+  /**
+   * Non-blocking related lessons for proposal hints. Duplicates are excluded
+   * (callers only request hints after the duplicate check passes).
+   */
+  findNearMatches(role: LessonRole, text: string, limit = MAX_NEAR_MATCHES): LessonNearMatch[] {
+    const matches: LessonNearMatch[] = [];
+    for (const row of this.duplicateCandidates(role)) {
+      const assessment = assessLessonSimilarity(text, row.text);
+      if (assessment.duplicate) continue;
+      const score = Math.max(assessment.jaccard, assessment.containment);
+      if (score < NEAR_MATCH_SIMILARITY_THRESHOLD) continue;
+      matches.push({
+        lesson: row,
+        score,
+        jaccard: assessment.jaccard,
+        containment: assessment.containment,
+      });
+    }
+    matches.sort((left, right) =>
+      right.score - left.score
+      || right.jaccard - left.jaccard
+      || left.lesson.id - right.lesson.id);
+    return matches.slice(0, Math.max(1, Math.floor(limit)));
   }
 
   insert(input: InsertLessonInput): number {
@@ -361,27 +490,17 @@ export class LessonsRepository {
     );
   }
 
-  private duplicateCandidates(role: LessonRole, text: string): LessonRow[] {
-    const fallback = (): LessonRow[] => this.db.all<LessonRow>(
-      "SELECT * FROM lessons WHERE role = ? AND status <> 'rejected' ORDER BY id LIMIT 200",
+  /**
+   * Candidate scope is the proposing role plus role-agnostic `*` lessons.
+   * Rejected lessons never count as duplicates; proposed/approved/retired all
+   * do. Scan every scoped row directly so expanded candidates are not lost to
+   * an FTS top-N cut or tokenizer differences (the lessons table is small).
+   */
+  private duplicateCandidates(role: LessonRole): LessonRow[] {
+    return this.db.all<LessonRow>(
+      "SELECT * FROM lessons WHERE role IN (?, '*') AND status <> 'rejected' ORDER BY id",
       [role],
     );
-    const tokens = lessonTokens(text).slice(0, 40);
-    if (tokens.length === 0) return fallback();
-
-    const match = tokens.map((token) => `"${token.replace(/"/g, "")}"`).join(" OR ");
-    try {
-      return this.db.all<LessonRow>(
-        `SELECT lessons.* FROM lessons_fts
-         JOIN lessons ON lessons.id = lessons_fts.rowid
-         WHERE lessons_fts MATCH ? AND lessons.role = ? AND lessons.status <> 'rejected'
-         ORDER BY bm25(lessons_fts), lessons.id
-         LIMIT 25`,
-        [match, role],
-      );
-    } catch {
-      return fallback();
-    }
   }
 }
 

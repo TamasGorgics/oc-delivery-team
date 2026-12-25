@@ -72,6 +72,17 @@ Loop rows are keyed by `(run_id, phase, role)`; the empty role is the phase/wave
 
 Migration 3 rebuilds `loops` in one transaction: it creates a scratch table with the new role column and primary key, aggregate-copies legacy rows into `role = ''` with `SUM(count)`, drops and renames tables, then verifies the required columns, `role NOT NULL`, and exact primary-key order. The rebuild repairs a drifted table that has no matching primary key or duplicate `(run_id, phase)` rows; verification or copy failure rolls back to the old table and counts. `migrate()` re-reads `schema_migrations` for a version inside that migration's transaction, so concurrent first opens do not double-apply, and `toVersion` comes from the post-run maximum. Orphan legacy loop rows that reference a missing run fail the foreign-key check and roll back safely; they must be cleaned up before retrying.
 
+## v0.5.0 feedback fixes
+
+All v0.5.0 additions reuse existing tables and events; schema version remains 3 (no new migration).
+
+- **Review-artifact freshness (`src/state/artifacts.ts`, `src/state/reviews.ts`, `src/state/review-archive.ts`).** Gate evaluation derives an expected generation from `phase_transitions` (`countPhaseEntries`: wave mode counts `qa` entries; sequential mode counts the reviewer's own phase) and compares it with the artifact footer's `GENERATION: <n>` line. Missing markers fail from generation 2 onward; invalid or mismatched markers fail at any generation with `stale_review_artifact`. On successful re-entry into a review phase, previous regular artifacts are copied best-effort to `<run>/archive/<stem>.g<old>.md`; archive errors surface as `archive_errors` without failing the transition, and loop-cap-failed rewinds and disabled reviewers are not archived. `team_status` exposes `review_wave.stale`, `stale_members`, and `gate.freshness` (`expected`, `found`, `stale`, `accepted`, `reason`) for wave members and sequential gates.
+- **Documentation handoff (`src/tools/commit-docs.ts`, `src/state/docs-commit.ts`).** `team_commit_docs` is gated to the `docs` agent in an open `docs` phase; `docs` keeps `shell: "deny"`. Paths are validated against the Stack Profile docs globs (rejecting the data root, non-docs paths, traversal, pathspec magic, directories, symlink documentation paths, and symlink escapes) and committed with argv-array Git and an explicit pathspec so unrelated staged or unstaged changes stay untouched. No push, branch, PR, or `gh` code path exists.
+- **Lesson approvals (`src/cli/lessons.ts`, `src/state/lessons.ts`, `src/hooks/cli-approval.ts`).** `team lessons review` is a read-only human CLI table. `approve|reject|retire` validate every ID before writing so multi-ID batches are atomic; `approve|reject --run` previews without `--yes`; `report.ts` renders `## Pending Lesson Approvals` on `retro` and `done`. `cli-approval.ts` tokenizes decoded shell text and blocks mutating lesson/prompt approval invocations with `cli_approval_blocked`; per the human-approved amendment it is a fail-closed static scanner and best-effort defense-in-depth guard, not a sandbox (README documents the boundary and residuals).
+- **Step budgets (`src/state/step-budgets.ts`).** Status and report expose configured budgets with `stepsSource` (`default` | `config` | `unlimited`) and best-effort observed steps summed from existing `messages` rows, with an integer-safe 80% (`0.8`) warning. Defaults live in `src/roles.ts` (`developer` 100, `adversary` 80).
+- **Infrastructure failures (`src/hooks/infra-failure.ts`, `src/state/infra-failures.ts`, `src/tools/loop.ts`).** A pure classifier with a strict allowlist and workflow denylist emits sanitized, bounded `infrastructure.failure` events from `session.execution.failed` and subagent/task `execute.after` errors. `team_loop(failure_kind="infrastructure")` consumes one fresh corroborating event to skip the workflow counter once; `infra_count` is capped by `maxInfraRetries` (default 3), while unverified claims and explicit workflow retries/rewinds count as workflow retries. No `retry` session hook is registered.
+- **Background jobs (`src/state/background-jobs.ts`).** Ingested `session.shell.started`/`session.shell.ended` (plus `session.deleted`) events track open test-relevant jobs by normalized token match. Open jobs block the test gate with `pending_background_jobs`, surface in `team_status.pending_jobs` and the report, and expire 60 minutes after `started_at`; `session.idle` neither clears jobs nor ends a session.
+
 ## Agents and prompts
 
 Each role has one responsibility, a default prompt, a model tier, a write scope, and a shell policy. Developers commit their verified changes; the read-only lead never commits, runs git, or edits files. Agents are registered through `agent.transform`; prompts are resolved from:
@@ -95,7 +106,7 @@ Worktrees and concurrent reviewer processes share the main repository's `.team/`
 
 - Review identity is preserved end to end: child tool calls carry `agent: "qa"`/`"adversary"`, notes keep the caller agent, loop events add `role` only for non-empty roles, and the `review.wave.*` events record the wave lifecycle. `team report` renders role-qualified loop rows and a `## Review wave` section only when wave events exist; JSONL trace output needs no format change.
 - Only an intentional gate denial throws. Trace, event, and injection paths swallow and record their own failures.
-- Edit and scope gates run in `execute.before`; the CLI approval commands are blocked from agent shell sessions.
+- Edit and scope gates run in `execute.before`; the CLI approval commands are blocked from agent shell sessions by the fail-closed `src/hooks/cli-approval.ts` scanner (best-effort defense-in-depth, not a sandbox; see README for the boundary and residuals).
 - Trace capture is opt-in and redacts secret-like values before persistence and export.
 - Approved lessons are ranked with FTS/BM25, scoped by role and stack, capped by `topN` and `budgetChars`, and injected through the context hook. The hook performs no network I/O and never fails the request.
 - Every model request can inherit the host default; optional routing maps roles and tiers to configured models with fallback diagnostics.
@@ -118,6 +129,10 @@ The eval harness copies a fixture into a temporary project, seeds the effective 
 | `src/state/` | SQLite adapter, repositories, gates, tracing, reports |
 | `src/state/reviews.ts` | Review-wave members, advance target, barrier, status payload, and serializers |
 | `src/state/worktrees.ts` | Worktree Git probing, creation, and fallback error contracts |
+| `src/state/artifacts.ts`, `src/state/review-archive.ts` | Review footer parsing, generation freshness checks, and re-entry archiving |
+| `src/hooks/cli-approval.ts` | Fail-closed decoded-shell scanner for mutating lesson/prompt approval commands |
+| `src/state/docs-commit.ts`, `src/tools/commit-docs.ts` | Docs path validation and the `team_commit_docs` argv-array Git tool |
+| `src/state/step-budgets.ts`, `src/state/background-jobs.ts`, `src/state/infra-failures.ts`, `src/hooks/infra-failure.ts` | Step-budget surfacing, background-job tracking, and infrastructure-failure classification |
 | `src/tools/`, `src/hooks/`, `src/commands.ts` | Orchestration surface and host hooks |
 | `src/cli/` | Human-only CLI |
 | `src/evals/` | Task loading, criteria, runner, snapshots, and reports |

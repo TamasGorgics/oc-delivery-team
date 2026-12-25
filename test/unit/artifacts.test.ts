@@ -48,6 +48,14 @@ function gate(
     readonly profile?: StackProfile;
     readonly notes?: readonly { kind: string; text: string }[];
     readonly artifact?: string;
+    readonly reviewGeneration?: number;
+    readonly pendingBackgroundJobs?: readonly {
+      readonly shell_id: string;
+      readonly session_id: string;
+      readonly command: string;
+      readonly agent: string | null;
+      readonly started_at: string;
+    }[];
   } = {},
 ) {
   const root = tempRoot();
@@ -60,6 +68,8 @@ function gate(
     runId: run,
     profile: options.profile ?? noTestProfile,
     notes: options.notes ?? [],
+    ...(options.reviewGeneration === undefined ? {} : { reviewGeneration: options.reviewGeneration }),
+    ...(options.pendingBackgroundJobs === undefined ? {} : { pendingBackgroundJobs: options.pendingBackgroundJobs }),
   });
 }
 
@@ -218,6 +228,42 @@ describe("phase gate table", () => {
     expectGate(gate("test", footer(["RESULT: PASS", "COMMAND: bun test", "EXIT: 0", "broken"])), false, "invalid_footer");
   });
 
+  test("test gate errors always include the full RESULT, COMMAND, EXIT schema", () => {
+    const failing = [
+      gate("test", undefined),
+      gate("test", "# Tests\n"),
+      gate("test", `${footer(["RESULT: PASS"])}\ntrailing\n`),
+      gate("test", footer(["RESULT: PASS", "COMMAND: bun test", "EXIT: 0", "broken"])),
+      gate("test", footer(["RESULT: PASS", "EXIT: 0"])),
+      gate("test", footer(["RESULT: PASS", "COMMAND: bun test"])),
+      gate("test", footer(["RESULT: PASS", "COMMAND: bun test", "EXIT: no"])),
+      gate("test", footer(["RESULT: PASS", "COMMAND: bun test", "EXIT: 1"])),
+      gate("test", footer(["RESULT: FAIL", "COMMAND: bun test", "EXIT: 1"])),
+      gate("test", footer(["RESULT: MAYBE", "COMMAND: bun test", "EXIT: 0"])),
+      gate("test", footer(["RESULT: SKIPPED"]), { profile: testCommandProfile }),
+      gate("test", footer(["RESULT: SKIPPED"])),
+      gate("test", footer(["RESULT: PASS", "COMMAND: bun test", "EXIT: 0"]), {
+        pendingBackgroundJobs: [{
+          shell_id: "sh_1",
+          session_id: "tester-session",
+          command: "bun test",
+          agent: "tester",
+          started_at: "2026-01-01T10:00:00.000Z",
+        }],
+      }),
+    ];
+    for (const result of failing) {
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain("RESULT");
+      expect(result.message).toContain("COMMAND");
+      expect(result.message).toContain("EXIT");
+    }
+
+    const pending = failing[failing.length - 1]!;
+    expect(pending.code).toBe("pending_background_jobs");
+    expect(pending.message).toContain("bun test");
+  });
+
   test("qa requires VERDICT: PASS", () => {
     expectGate(gate("qa", undefined), false, "missing_artifact");
     expectGate(gate("qa", footer(["VERDICT: FAIL"])), false, "verdict_not_pass");
@@ -229,6 +275,74 @@ describe("phase gate table", () => {
     expectGate(gate("adversary", footer(["BLOCKERS: many"])), false, "invalid_footer");
     expectGate(gate("adversary", footer(["BLOCKERS: 2"])), false, "blockers");
     expectGate(gate("adversary", footer(["BLOCKERS: 0"])), true, "ok");
+  });
+
+  test("review freshness accepts legacy unmarked generation 1 and enforces GENERATION from generation 2", () => {
+    const cases = [
+      { phase: "qa" as const, required: "VERDICT: PASS", artifact: "qa.md" },
+      { phase: "adversary" as const, required: "BLOCKERS: 0", artifact: "adversary.md" },
+    ];
+
+    for (const { phase, required, artifact } of cases) {
+      const legacy = gate(phase, footer([required]), { reviewGeneration: 1 });
+      expect(legacy.ok).toBe(true);
+      expect(legacy.freshness).toEqual({
+        expected: 1,
+        found: null,
+        stale: false,
+        accepted: true,
+        reason: "legacy_unmarked",
+      });
+
+      const missingAtTwo = gate(phase, footer([required]), { reviewGeneration: 2 });
+      expect(missingAtTwo.ok).toBe(false);
+      expect(missingAtTwo.code).toBe("stale_review_artifact");
+      expect(missingAtTwo.freshness).toEqual({
+        expected: 2,
+        found: null,
+        stale: true,
+        accepted: false,
+        reason: "missing_generation",
+      });
+      expect(missingAtTwo.message).toContain(artifact);
+      expect(missingAtTwo.message).toContain("expected GENERATION: 2");
+
+      const mismatch = gate(phase, footer([required, "GENERATION: 1"]), { reviewGeneration: 2 });
+      expect(mismatch.ok).toBe(false);
+      expect(mismatch.code).toBe("stale_review_artifact");
+      expect(mismatch.freshness).toEqual({
+        expected: 2,
+        found: 1,
+        stale: true,
+        accepted: false,
+        reason: "generation_mismatch",
+      });
+      expect(mismatch.message).toContain("found GENERATION: 1");
+      expect(mismatch.message).toContain("expected GENERATION: 2");
+
+      const current = gate(phase, footer([required, "GENERATION: 2"]), { reviewGeneration: 2 });
+      expect(current.ok).toBe(true);
+      expect(current.code).toBe("ok");
+      expect(current.freshness).toEqual({
+        expected: 2,
+        found: 2,
+        stale: false,
+        accepted: true,
+        reason: "current",
+      });
+
+      const malformed = gate(phase, footer([required, "GENERATION: two"]), { reviewGeneration: 2 });
+      expect(malformed.ok).toBe(false);
+      expect(malformed.code).toBe("stale_review_artifact");
+      expect(malformed.freshness).toMatchObject({ stale: true, reason: "invalid_generation" });
+    }
+  });
+
+  test("a mismatched GENERATION marker is rejected even at generation 1", () => {
+    const result = gate("qa", footer(["VERDICT: PASS", "GENERATION: 2"]), { reviewGeneration: 1 });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("stale_review_artifact");
+    expect(result.freshness).toMatchObject({ expected: 1, found: 2, stale: true, reason: "generation_mismatch" });
   });
 
   test("covers every phase name exactly once in the artifact table", () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import deliveryTeam, { getDeliveryTeamSnapshot } from "../../src/index";
@@ -151,6 +151,7 @@ describe("tool registration and team_start", () => {
     const harness = await setup();
     expect([...harness.fake.state.tools.keys()].sort()).toEqual([
       "team_advance",
+      "team_commit_docs",
       "team_lesson_propose",
       "team_loop",
       "team_note",
@@ -255,6 +256,125 @@ describe("tool registration and team_start", () => {
     expect(status.recent_tool_calls).toHaveLength(2);
     expect(status.recent_tool_calls.map((row: any) => row.tool).sort()).toEqual(["read", "shell"]);
     expect(status.text).toBeUndefined();
+  });
+
+  test("team_status preserves real host session, message, and tool-call IDs in recent events", async () => {
+    const harness = await setup({ config: { gating: { enabled: false } } });
+    const sessionId = "ses_d584a32b1ffek15onYJ7qSE5fw";
+    const messageId = "msg_d584a32b1ffek15onYJ7qSE5fw";
+    const callId = "call_d584a32b1ffek15onYJ7qSE5fw";
+    const started = await call(
+      harness,
+      "team_start",
+      { title: "Host IDs" },
+      { sessionID: sessionId, agent: "team-lead" },
+    );
+    const run = started.run as string;
+
+    await harness.fake.invokeToolBefore({
+      tool: "read",
+      input: { path: "src/a.ts" },
+      sessionID: sessionId,
+      agent: "team-lead",
+      messageID: messageId,
+      id: callId,
+    });
+
+    const status = await call(harness, "team_status", { run });
+    const toolBefore = status.recent_events.find((event: any) => event.kind === "tool.before");
+    expect(toolBefore?.data.session_id).toBe(sessionId);
+    expect(toolBefore?.data.message_id).toBe(messageId);
+    expect(toolBefore?.data.tool_call_id).toBe(callId);
+    expect(toolBefore?.data.tool).toBe("read");
+    expect(toolBefore?.data.input_keys).toEqual(["path"]);
+  });
+
+  test("team_status exposes step budgets, observed steps, and the 0.8 warning threshold", async () => {
+    const harness = await setup({
+      config: { models: { params: { developer: { maxSteps: 10 } } } },
+    });
+    const started = await call(harness, "team_start", { title: "Budgets" });
+    const run = started.run as string;
+
+    const initial = await call(harness, "team_status", { run });
+    expect(initial.step_budgets).toMatchObject({
+      threshold: 0.8,
+      roles: {
+        "team-lead": { stepsSource: "unlimited", observed: 0, warning: false },
+        developer: { steps: 10, stepsSource: "config", observed: 0, warning: false },
+        adversary: { steps: 80, stepsSource: "default", observed: 0, warning: false },
+      },
+      warnings: [],
+    });
+    expect(initial.step_budgets.roles["team-lead"]).not.toHaveProperty("steps");
+    expect(initial.step_budgets.sessions).toEqual([
+      { session_id: "session-1", role: "team-lead", observed: 0 },
+    ]);
+
+    const insertMessages = async (count: number, offset: number): Promise<void> => {
+      const { db } = await openDatabase(path.join(harness.rootDir, "team.db"));
+      try {
+        const runs = new RunRepository(db);
+        if (!runs.getSession("session-budget-dev")) {
+          runs.upsertSession({ id: "session-budget-dev", agent: "developer", runId: run });
+        }
+        for (let index = 0; index < count; index += 1) {
+          runs.upsertMessage({
+            id: `budget-message-${offset + index}`,
+            sessionId: "session-budget-dev",
+            runId: run,
+            agent: "developer",
+            model: "provider/model",
+            tokensIn: 2,
+            tokensOut: 1,
+            cost: 0.0001,
+          });
+        }
+      } finally {
+        db.close();
+      }
+    };
+
+    await insertMessages(7, 0);
+    const below = await call(harness, "team_status", { run });
+    expect(below.step_budgets.roles.developer).toEqual({
+      role: "developer",
+      steps: 10,
+      stepsSource: "config",
+      observed: 7,
+      warning: false,
+    });
+    expect(below.step_budgets.warnings).toEqual([]);
+    expect(below.step_budgets.sessions).toContainEqual({
+      session_id: "session-budget-dev",
+      role: "developer",
+      observed: 7,
+    });
+
+    await insertMessages(1, 7);
+    const atThreshold = await call(harness, "team_status", { run });
+    expect(atThreshold.step_budgets.roles.developer).toMatchObject({
+      steps: 10,
+      stepsSource: "config",
+      observed: 8,
+      warning: true,
+    });
+    expect(atThreshold.step_budgets.warnings).toEqual([
+      expect.objectContaining({
+        role: "developer",
+        steps: 10,
+        observed: 8,
+        threshold: 0.8,
+        percent: 80,
+      }),
+    ]);
+
+    const response = await harness.fake.invokeTool("team_status", { run });
+    const text = (response.content as Array<{ text: string }>)[0]!.text;
+    expect(text).toContain("Step budgets:");
+    expect(text).toContain("developer 8/10 (config) WARNING");
+    expect(text).toContain("Step budget warning:");
+    expect(text).toContain("8/10 steps");
   });
 
   test("team_status makes the plan phase a spec-owned verification step", async () => {
@@ -992,6 +1112,8 @@ describe("parallel review wave", () => {
     writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0"]));
     expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
 
+    const runDir = path.join(harness.rootDir, "runs", run);
+    const archiveDir = path.join(runDir, "archive");
     const firstRewind = await call(harness, "team_rewind", { run, to: "qa", reason: "restart wave" });
     expect(firstRewind).toMatchObject({
       ok: true,
@@ -1001,6 +1123,14 @@ describe("parallel review wave", () => {
       loop_count: 1,
     });
     expect(firstRewind.review_generation).toBe(2);
+    expect(firstRewind.archived).toEqual([
+      path.join(archiveDir, "qa.g1.md"),
+      path.join(archiveDir, "adversary.g1.md"),
+    ]);
+    expect(existsSync(path.join(archiveDir, "qa.g1.md"))).toBe(true);
+    expect(existsSync(path.join(archiveDir, "adversary.g1.md"))).toBe(true);
+    expect(existsSync(path.join(runDir, "qa.md"))).toBe(true);
+    expect(existsSync(path.join(runDir, "adversary.md"))).toBe(true);
     expect(await loopCounts(harness, run)).toEqual({ "qa:": 1, "qa:qa": 1 });
     const rewindEventKinds = (await runEvents(harness, run)).map((event) => event.kind);
     expect(rewindEventKinds.slice(-3)).toEqual(["loop.incremented", "phase.rewound", "review.wave.started"]);
@@ -1008,11 +1138,63 @@ describe("parallel review wave", () => {
     expect(rewoundEvents).toHaveLength(2);
     expect(rewoundEvents[1].data).toMatchObject({ phase: "qa", cause: "rewind", generation: 2, max_loops: 2 });
 
-    // Previously passing artifacts are stale-but-accepted by design; the barrier passes.
-    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
-    expect(await call(harness, "team_rewind", { run, to: "qa", reason: "restart again" }))
-      .toMatchObject({ ok: true, loop_count: 2, review_generation: 3 });
+    // Generation-1 artifacts left in place are stale at generation 2.
+    const staleAdvance = await call(harness, "team_advance", { run });
+    expect(staleAdvance).toMatchObject({
+      ok: false,
+      code: "gate_denied",
+      phase: "qa",
+      gate: {
+        ok: false,
+        code: "stale_review_artifact",
+        members: [
+          {
+            role: "qa",
+            code: "stale_review_artifact",
+            freshness: { expected: 2, found: null, stale: true, reason: "missing_generation" },
+          },
+          {
+            role: "adversary",
+            code: "stale_review_artifact",
+            freshness: { expected: 2, found: null, stale: true, reason: "missing_generation" },
+          },
+        ],
+      },
+    });
+    expect((await readRun(harness, run))?.phase).toBe("qa");
 
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 2"]));
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 2"]));
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
+    const secondRewind = await call(harness, "team_rewind", { run, to: "qa", reason: "restart again" });
+    expect(secondRewind).toMatchObject({ ok: true, loop_count: 2, review_generation: 3 });
+    expect(existsSync(path.join(archiveDir, "qa.g2.md"))).toBe(true);
+    expect(existsSync(path.join(archiveDir, "adversary.g2.md"))).toBe(true);
+
+    const staleMismatch = await call(harness, "team_advance", { run });
+    expect(staleMismatch).toMatchObject({
+      ok: false,
+      code: "gate_denied",
+      gate: {
+        code: "stale_review_artifact",
+        members: [
+          {
+            role: "qa",
+            code: "stale_review_artifact",
+            freshness: { expected: 3, found: 2, stale: true, reason: "generation_mismatch" },
+          },
+          {
+            role: "adversary",
+            code: "stale_review_artifact",
+            freshness: { expected: 3, found: 2, stale: true, reason: "generation_mismatch" },
+          },
+        ],
+      },
+    });
+    expect((await readRun(harness, run))?.phase).toBe("qa");
+
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 3"]));
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 3"]));
     expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
     const escalationsBefore = (await runEvents(harness, run)).filter((event) => event.kind === "review.wave.started").length;
     const exceeded = await call(harness, "team_rewind", { run, to: "qa", reason: "too many" });
@@ -1024,6 +1206,8 @@ describe("parallel review wave", () => {
       count: 3,
     });
     expect((await readRun(harness, run))?.phase).toBe("docs");
+    expect(existsSync(path.join(archiveDir, "qa.g3.md"))).toBe(false);
+    expect(existsSync(path.join(archiveDir, "adversary.g3.md"))).toBe(false);
     const escalationsAfter = (await runEvents(harness, run)).filter((event) => event.kind === "review.wave.started").length;
     expect(escalationsAfter).toBe(escalationsBefore);
   });
@@ -1087,6 +1271,206 @@ describe("parallel review wave", () => {
       .toMatchObject({ ok: false, code: "review_role_not_enabled" });
     expect(await call(sequential, "team_loop", { run: sequentialRun, reason: "plain" }))
       .toMatchObject({ loop_count: 1 });
+  });
+});
+
+describe("review artifact freshness", () => {
+  test("wave rewind qa -> implement -> qa rejects stale artifacts and surfaces freshness", async () => {
+    const harness = await setup();
+    const run = (await call(harness, "team_start", { title: "Wave freshness" })).run as string;
+    await driveToQa(harness, run);
+    const runDir = path.join(harness.rootDir, "runs", run);
+    const archiveDir = path.join(runDir, "archive");
+
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS"]));
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0"]));
+    const current = await call(harness, "team_status", { run });
+    expect(current.review_wave).toMatchObject({
+      generation: 1,
+      ready: true,
+      stale: false,
+      stale_members: [],
+    });
+    expect(current.review_wave.members.map((member: any) => member.gate.freshness)).toEqual([
+      { expected: 1, found: null, stale: false, accepted: true, reason: "legacy_unmarked" },
+      { expected: 1, found: null, stale: false, accepted: true, reason: "legacy_unmarked" },
+    ]);
+
+    expect(await call(harness, "team_rewind", { run, to: "implement", reason: "fix findings" }))
+      .toMatchObject({ ok: true, to: "implement" });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "test" });
+    const reentry = await call(harness, "team_advance", { run });
+    expect(reentry).toMatchObject({ ok: true, to: "qa" });
+    expect(reentry.archived).toEqual([
+      path.join(archiveDir, "qa.g1.md"),
+      path.join(archiveDir, "adversary.g1.md"),
+    ]);
+
+    const stale = await call(harness, "team_status", { run });
+    expect(stale.review_wave).toMatchObject({
+      enabled: true,
+      active: true,
+      ready: false,
+      phase: "qa",
+      generation: 2,
+      stale: true,
+      stale_members: ["qa", "adversary"],
+    });
+    expect(stale.review_wave.members[0].gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      freshness: { expected: 2, found: null, stale: true, accepted: false, reason: "missing_generation" },
+    });
+    expect(stale.review_wave.members[1].gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      freshness: { expected: 2, found: null, stale: true, accepted: false, reason: "missing_generation" },
+    });
+    expect(stale.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      members: [
+        { role: "qa", code: "stale_review_artifact" },
+        { role: "adversary", code: "stale_review_artifact" },
+      ],
+    });
+
+    const denied = await call(harness, "team_advance", { run });
+    expect(denied).toMatchObject({
+      ok: false,
+      code: "gate_denied",
+      phase: "qa",
+      gate: { ok: false, code: "stale_review_artifact", artifact: "qa.md" },
+    });
+    expect((await readRun(harness, run))?.phase).toBe("qa");
+  });
+
+  test("sequential rewind re-entry rejects stale per-phase artifacts and surfaces gate freshness", async () => {
+    const harness = await setup({ config: { reviews: { parallel: false } } });
+    const run = (await call(harness, "team_start", { title: "Sequential freshness" })).run as string;
+    await driveToQa(harness, run);
+    const runDir = path.join(harness.rootDir, "runs", run);
+    const archiveDir = path.join(runDir, "archive");
+
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 1"]));
+    const atQa = await call(harness, "team_status", { run });
+    expect(atQa.gate).toMatchObject({
+      ok: true,
+      code: "ok",
+      freshness: { expected: 1, found: 1, stale: false, accepted: true, reason: "current" },
+    });
+    expect(atQa.review_wave).toMatchObject({ enabled: false, active: false, members: [] });
+    expect(atQa.review_wave).not.toHaveProperty("stale");
+    expect(atQa.review_wave).not.toHaveProperty("stale_members");
+
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "adversary" });
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 1"]));
+    expect(await call(harness, "team_rewind", { run, to: "implement", reason: "fix findings" }))
+      .toMatchObject({ ok: true, to: "implement" });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "test" });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "qa" });
+
+    expect(existsSync(path.join(archiveDir, "qa.g1.md"))).toBe(true);
+    expect(existsSync(path.join(archiveDir, "adversary.g1.md"))).toBe(false);
+    const staleQa = await call(harness, "team_status", { run });
+    expect(staleQa.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      artifact: "qa.md",
+      freshness: { expected: 2, found: 1, stale: true, accepted: false, reason: "generation_mismatch" },
+    });
+    const deniedQa = await call(harness, "team_advance", { run });
+    expect(deniedQa).toMatchObject({
+      ok: false,
+      code: "gate_denied",
+      phase: "qa",
+      gate: {
+        code: "stale_review_artifact",
+        artifact: "qa.md",
+        freshness: { expected: 2, found: 1, stale: true, reason: "generation_mismatch" },
+      },
+    });
+
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 2"]));
+    const freshQa = await call(harness, "team_status", { run });
+    expect(freshQa.gate).toMatchObject({
+      ok: true,
+      code: "ok",
+      freshness: { expected: 2, found: 2, stale: false, accepted: true, reason: "current" },
+    });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "adversary" });
+    expect(existsSync(path.join(archiveDir, "adversary.g1.md"))).toBe(true);
+
+    const staleAdversary = await call(harness, "team_status", { run });
+    expect(staleAdversary.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      artifact: "adversary.md",
+      freshness: { expected: 2, found: 1, stale: true, accepted: false, reason: "generation_mismatch" },
+    });
+    const deniedAdversary = await call(harness, "team_advance", { run });
+    expect(deniedAdversary).toMatchObject({
+      ok: false,
+      code: "gate_denied",
+      gate: {
+        code: "stale_review_artifact",
+        artifact: "adversary.md",
+        freshness: { expected: 2, found: 1, stale: true, reason: "generation_mismatch" },
+      },
+    });
+
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 2"]));
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
+  });
+
+  test("archive failures are surfaced without failing a successful rewind", async () => {
+    const harness = await setup({ config: { reviews: { parallel: true } } });
+    const run = (await call(harness, "team_start", { title: "Archive failure" })).run as string;
+    await driveToQa(harness, run);
+    const runDir = path.join(harness.rootDir, "runs", run);
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 1"]));
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0", "GENERATION: 1"]));
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "docs" });
+    writeFileSync(path.join(runDir, "archive"), "not a directory\n", "utf8");
+
+    const rewind = await call(harness, "team_rewind", { run, to: "qa", reason: "restart wave" });
+    expect(rewind).toMatchObject({ ok: true, from: "docs", to: "qa", review_generation: 2 });
+    expect(rewind.archive_errors).toHaveLength(2);
+    expect(rewind.archive_errors.map((entry: any) => entry.artifact)).toEqual(["qa.md", "adversary.md"]);
+    expect(existsSync(path.join(runDir, "qa.md"))).toBe(true);
+    expect(existsSync(path.join(runDir, "adversary.md"))).toBe(true);
+    expect((await readRun(harness, run))?.phase).toBe("qa");
+    expect((await runEvents(harness, run)).filter(
+      (event) => event.kind === "review.artifact.archive_error",
+    )).toHaveLength(2);
+  });
+
+  test("disabled reviewer artifacts are never archived and remain untouched", async () => {
+    const harness = await setup({ config: { roles: { disabled: ["adversary"] } } });
+    const run = (await call(harness, "team_start", { title: "Disabled archive" })).run as string;
+    await driveToQa(harness, run);
+    const runDir = path.join(harness.rootDir, "runs", run);
+    const archiveDir = path.join(runDir, "archive");
+    const adversaryPath = path.join(runDir, "adversary.md");
+    writeArtifact(harness, run, "qa.md", footer(["VERDICT: PASS", "GENERATION: 1"]));
+    writeArtifact(harness, run, "adversary.md", footer(["BLOCKERS: 0"]));
+    const adversaryBefore = readFileSync(adversaryPath, "utf8");
+
+    expect(await call(harness, "team_rewind", { run, to: "implement", reason: "fix findings" }))
+      .toMatchObject({ ok: true, to: "implement" });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "test" });
+    expect(await call(harness, "team_advance", { run })).toMatchObject({ ok: true, to: "qa" });
+
+    expect(existsSync(path.join(archiveDir, "qa.g1.md"))).toBe(true);
+    expect(existsSync(path.join(archiveDir, "adversary.g1.md"))).toBe(false);
+    expect(readFileSync(adversaryPath, "utf8")).toBe(adversaryBefore);
+    const status = await call(harness, "team_status", { run });
+    expect(status.gate).toMatchObject({
+      ok: false,
+      code: "stale_review_artifact",
+      artifact: "qa.md",
+      freshness: { expected: 2, found: 1, stale: true },
+    });
   });
 });
 
@@ -1406,7 +1790,7 @@ describe("database unavailable behavior", () => {
     expect(snapshot?.database.status).toBe("unavailable");
     expect(snapshot?.database.error).toBeTruthy();
     expect(snapshot?.setupWarnings.some((warning) => warning.startsWith("database.open:"))).toBe(true);
-    expect(harness.fake.state.tools.size).toBe(10);
+    expect(harness.fake.state.tools.size).toBe(11);
 
     expect(await call(harness, "team_start", { title: "No db" }))
       .toMatchObject({ ok: false, code: "database_unavailable" });

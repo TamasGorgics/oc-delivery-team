@@ -15,18 +15,21 @@ import {
   type RunRow,
   type ToolCallRow,
 } from "../state/runs";
+import { listPendingBackgroundJobs } from "../state/background-jobs";
 import { openDatabase } from "../state/db";
 import { EvalRepository } from "../state/evals";
 import {
   LESSON_STATUSES,
   LessonsRepository,
   isLessonStatus,
+  type LessonRow,
   type LessonStatus,
 } from "../state/lessons";
 import { ensureDirectory, resolveMainRepoDirectory } from "../state/paths";
 import { PromptRepository, type PromptVersionRow } from "../state/prompts";
 import { redactSecrets, redactText } from "../state/privacy";
 import { renderRunReport } from "../state/report";
+import { stepBudgetsFromRoutes } from "../state/step-budgets";
 import { listTeamWorktrees } from "../state/worktrees";
 import { StackService } from "../stack/service";
 import { getDefaultPrompt, withRuntimeGuidance } from "../prompts";
@@ -38,6 +41,7 @@ import {
   findStaleLessons,
   lessonExportStem,
   renderLessonExport,
+  renderLessonReviewTable,
 } from "./lessons";
 
 export interface CliIO {
@@ -56,6 +60,7 @@ interface ParsedArgs {
   readonly by?: string;
   readonly open: boolean;
   readonly jsonl: boolean;
+  readonly yes: boolean;
   readonly help: boolean;
 }
 
@@ -68,9 +73,14 @@ Commands:
   team runs [--open]               List runs as JSON
   team report <run>                Render a run report as Markdown
   team trace <run> [--jsonl]       Show tool calls and events as JSON or JSONL
-  team lessons [--status <status>] List lessons
-  team lessons approve|reject|retire <id>
-                                   Change a lesson's status and decided_at
+  team lessons [--status <status>] List lessons as JSON
+  team lessons review [--run <id>] [--status <status>]
+                                   Review lessons as a plain-text table (human-only)
+  team lessons approve|reject <id...>
+                                   Change lesson status; multiple IDs apply atomically
+  team lessons approve|reject --run <run> [--yes]
+                                   Preview or apply a decision for a run's pending lessons
+  team lessons retire <id...>      Retire approved lessons; multiple IDs apply atomically
   team lessons export              Write approved lessons to <root>/lessons-export
   team lessons stale               Report high-hit approved lessons without evidence
   team prompts list                List proposed and decided prompt versions
@@ -85,7 +95,9 @@ Commands:
 Options:
   --root <dir>     Data root (default: <main repo>/.team)
   --db <file>      Database file (default: <root>/team.db)
-  --status <name>  Filter lessons by proposed, approved, retired, or rejected
+  --status <name>  Filter lessons by proposed, approved, retired, or rejected (list/review)
+  --run <id>       Filter review or select a run's pending lessons (approve/reject)
+  --yes            Apply a --run lesson decision (without it the decision is a preview)
   --models <name>  Model preset from evals/models/<name>.json (team eval run)
   --by <dimension> Group eval report by prompt_set_sha, model_set_sha, or both
   --open           Only include open runs (team runs)
@@ -124,6 +136,9 @@ export async function runTeamCli(
   try {
     if (command !== "eval" && (parsed.modelsPreset !== undefined || parsed.by !== undefined)) {
       throw new CliUsageError("--models and --by are supported only by team eval.");
+    }
+    if (command !== "lessons" && parsed.yes) {
+      throw new CliUsageError("--yes is supported only by team lessons.");
     }
     if (command === "db") {
       if (rest.length !== 1 || rest[0] !== "migrate") {
@@ -325,6 +340,9 @@ async function runReport(io: CliIO, args: ParsedArgs, runId: string): Promise<nu
       toolCalls: runs.listToolCalls(run.id),
       messages: runs.listMessages(run.id),
       sessions: runs.listSessionsForRun(run.id),
+      stepBudgets: stepBudgetsFromRoutes(runs.listRunModels(run.id)),
+      pendingLessons: new LessonsRepository(db).list({ status: "proposed", sourceRun: run.id }),
+      pendingJobs: listPendingBackgroundJobs(runs, run.id),
     }));
     return 0;
   } finally {
@@ -380,17 +398,48 @@ async function runLessons(
     if (rest.length > 1) {
       throw new CliUsageError("Usage: team lessons [--status <status>]");
     }
+    if (args.yes) throw new CliUsageError("--yes applies only to team lessons approve|reject --run.");
     return await runLessonList(io, args);
   }
 
+  if (action === "review") {
+    if (rest.length !== 1) {
+      throw new CliUsageError("Usage: team lessons review [--run <id>] [--status <status>]");
+    }
+    if (args.yes) throw new CliUsageError("--yes applies only to team lessons approve|reject --run.");
+    return await runLessonReview(io, args);
+  }
+
   if (action === "approve" || action === "reject" || action === "retire") {
-    if (rest.length !== 2) {
-      throw new CliUsageError(`Usage: team lessons ${action} <id>`);
-    }
     if (args.status !== undefined) {
-      throw new CliUsageError("--status applies only when listing lessons.");
+      throw new CliUsageError("--status applies only when listing or reviewing lessons.");
     }
-    return await runLessonStatus(io, args, action, parseLessonId(rest[1]));
+    const rawIds = rest.slice(1);
+    if (action === "retire") {
+      if (args.run !== undefined) {
+        throw new CliUsageError(
+          "team lessons retire accepts lesson IDs only; --run is supported only for approve and reject.",
+        );
+      }
+      if (args.yes) throw new CliUsageError("--yes applies only to team lessons approve|reject --run.");
+      if (rawIds.length === 0) {
+        throw new CliUsageError("Usage: team lessons retire <id...>");
+      }
+      return await runLessonStatusBatch(io, args, action, rawIds.map(parseLessonId));
+    }
+    if (args.run !== undefined) {
+      if (rawIds.length > 0) {
+        throw new CliUsageError("Pass either lesson IDs or --run, not both.");
+      }
+      return await runLessonRunDecision(io, args, action, args.run, args.yes);
+    }
+    if (args.yes) throw new CliUsageError("--yes applies only when --run is used.");
+    if (rawIds.length === 0) {
+      throw new CliUsageError(
+        `Usage: team lessons ${action} <id...> | team lessons ${action} --run <run> [--yes]`,
+      );
+    }
+    return await runLessonStatusBatch(io, args, action, rawIds.map(parseLessonId));
   }
 
   if (action === "export" || action === "stale") {
@@ -398,15 +447,16 @@ async function runLessons(
       throw new CliUsageError(`Usage: team lessons ${action}`);
     }
     if (args.status !== undefined) {
-      throw new CliUsageError("--status applies only when listing lessons.");
+      throw new CliUsageError("--status applies only when listing or reviewing lessons.");
     }
+    if (args.yes) throw new CliUsageError("--yes applies only to team lessons approve|reject --run.");
     return action === "export"
       ? await runLessonExport(io, args)
       : await runLessonStale(io, args);
   }
 
   throw new CliUsageError(
-    "Usage: team lessons [--status <status>] | approve|reject|retire <id> | export | stale",
+    "Usage: team lessons [--status <status>] | review [--run <id>] [--status <status>] | approve|reject <id...> | approve|reject --run <run> [--yes] | retire <id...> | export | stale",
   );
 }
 
@@ -429,46 +479,157 @@ async function runLessonList(io: CliIO, args: ParsedArgs): Promise<number> {
   }
 }
 
-async function runLessonStatus(
+async function runLessonReview(io: CliIO, args: ParsedArgs): Promise<number> {
+  const status = lessonStatusFilter(args);
+  const paths = resolvePaths(io, args);
+  const { db } = await openDatabase(paths.dbPath);
+  try {
+    const lessons = new LessonsRepository(db).list({
+      ...(status ? { status } : {}),
+      ...(args.run !== undefined ? { sourceRun: args.run } : {}),
+    });
+    io.stdout(renderLessonReviewTable(lessons));
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function runLessonStatusBatch(
   io: CliIO,
   args: ParsedArgs,
   action: "approve" | "reject" | "retire",
-  id: number,
+  requestedIds: readonly number[],
 ): Promise<number> {
-  const target: LessonStatus = action === "approve"
-    ? "approved"
-    : action === "reject"
-      ? "rejected"
-      : "retired";
+  const target = lessonTargetStatus(action);
+  const single = requestedIds.length === 1;
+  const ids = [...new Set(requestedIds)];
   const paths = resolvePaths(io, args);
   const { db } = await openDatabase(paths.dbPath);
   try {
     const lessons = new LessonsRepository(db);
-    const existing = lessons.get(id);
-    if (!existing) {
-      throw new CliCommandError(`Lesson ${id} was not found.`, "lesson_not_found");
-    }
-    if (action === "retire" && existing.status !== "approved" && existing.status !== "retired") {
-      throw new CliCommandError(
-        `Only approved lessons can be retired; lesson ${id} is ${existing.status}.`,
-        "invalid_transition",
-      );
+    const decidedAt = new Date().toISOString();
+    const results = db.transaction(() => {
+      const missing: number[] = [];
+      const existing = ids.map((id) => {
+        const row = lessons.get(id);
+        if (!row) missing.push(id);
+        return row;
+      });
+      if (missing.length > 0) {
+        throw new CliCommandError(
+          missing.length === 1
+            ? `Lesson ${missing[0]} was not found.`
+            : `Lessons ${missing.join(", ")} were not found.`,
+          "lesson_not_found",
+        );
+      }
+      const rows = existing.filter((row): row is LessonRow => row !== undefined);
+      if (action === "retire") {
+        for (const row of rows) {
+          if (row.status !== "approved" && row.status !== "retired") {
+            throw new CliCommandError(
+              `Only approved lessons can be retired; lesson ${row.id} is ${row.status}.`,
+              "invalid_transition",
+            );
+          }
+        }
+      }
+      return rows.map((row) => {
+        const changed = row.status !== target;
+        const lesson = changed ? lessons.setStatus(row.id, target, decidedAt) : row;
+        if (!lesson) throw new Error(`Lesson ${row.id} disappeared during update.`);
+        return { id: row.id, previous_status: row.status, changed, lesson };
+      });
+    });
+
+    if (single) {
+      const result = results[0];
+      if (!result) throw new Error(`Lesson ${ids[0]} could not be updated.`);
+      writeJson(io, {
+        ok: true,
+        database: paths.dbPath,
+        action,
+        previous_status: result.previous_status,
+        changed: result.changed,
+        lesson: result.lesson,
+      });
+      return 0;
     }
 
-    const changed = existing.status !== target;
-    const lesson = changed ? lessons.setStatus(id, target) : existing;
     writeJson(io, {
       ok: true,
       database: paths.dbPath,
       action,
-      previous_status: existing.status,
-      changed,
-      lesson,
+      count: results.length,
+      changed_count: results.filter((result) => result.changed).length,
+      results,
     });
     return 0;
   } finally {
     db.close();
   }
+}
+
+async function runLessonRunDecision(
+  io: CliIO,
+  args: ParsedArgs,
+  action: "approve" | "reject",
+  runId: string,
+  apply: boolean,
+): Promise<number> {
+  const target: LessonStatus = action === "approve" ? "approved" : "rejected";
+  const paths = resolvePaths(io, args);
+  const { db } = await openDatabase(paths.dbPath);
+  try {
+    const lessons = new LessonsRepository(db);
+    if (!apply) {
+      const pending = lessons.list({ status: "proposed", sourceRun: runId });
+      writeJson(io, {
+        ok: true,
+        database: paths.dbPath,
+        action,
+        run: runId,
+        preview: true,
+        applied: false,
+        requires_yes: true,
+        count: pending.length,
+        lesson_ids: pending.map((lesson) => lesson.id),
+        lessons: pending,
+      });
+      return 0;
+    }
+
+    const decidedAt = new Date().toISOString();
+    const results = db.transaction(() => {
+      const pending = lessons.list({ status: "proposed", sourceRun: runId });
+      return pending.map((row) => {
+        const lesson = lessons.setStatus(row.id, target, decidedAt);
+        if (!lesson) throw new Error(`Lesson ${row.id} disappeared during update.`);
+        return { id: row.id, previous_status: row.status, changed: true, lesson };
+      });
+    });
+
+    writeJson(io, {
+      ok: true,
+      database: paths.dbPath,
+      action,
+      run: runId,
+      preview: false,
+      applied: true,
+      count: results.length,
+      changed_count: results.length,
+      lesson_ids: results.map((result) => result.id),
+      results,
+    });
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function lessonTargetStatus(action: "approve" | "reject" | "retire"): LessonStatus {
+  return action === "approve" ? "approved" : action === "reject" ? "rejected" : "retired";
 }
 
 async function runLessonExport(io: CliIO, args: ParsedArgs): Promise<number> {
@@ -1119,6 +1280,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   let by: string | undefined;
   let open = false;
   let jsonl = false;
+  let yes = false;
   let help = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -1133,6 +1295,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     if (arg === "--jsonl") {
       jsonl = true;
+      continue;
+    }
+    if (arg === "--yes") {
+      yes = true;
       continue;
     }
     if (arg.startsWith("--root=")) {
@@ -1197,6 +1363,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(by ? { by } : {}),
     open,
     jsonl,
+    yes,
     help,
   };
 }

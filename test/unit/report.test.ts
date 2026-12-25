@@ -14,6 +14,7 @@ import type {
   SessionRow,
   ToolCallRow,
 } from "../../src/state/runs";
+import type { LessonRow } from "../../src/state/lessons";
 
 const directories: string[] = [];
 
@@ -147,6 +148,21 @@ const sessions: SessionRow[] = [
   },
 ];
 
+function pendingLesson(id: number, role: string, text: string): LessonRow {
+  return {
+    id,
+    role,
+    text,
+    evidence: null,
+    source_run: run.id,
+    stack_tag: "*",
+    status: "proposed",
+    hit_count: 0,
+    created_at: "2026-01-01T10:20:00.000Z",
+    decided_at: null,
+  };
+}
+
 function input(): ReportInput {
   return {
     run,
@@ -264,6 +280,99 @@ describe("run report", () => {
     expect(report.indexOf("## Review wave")).toBeLessThan(report.indexOf("## Gate denials"));
   });
 
+  test("renders pending background jobs, including zero-state and open jobs", () => {
+    const empty = renderRunReport(input());
+    expect(empty).toContain("## Pending background jobs");
+    expect(empty).toContain("Pending background jobs: 0.");
+
+    const report = renderRunReport({
+      ...input(),
+      pendingJobs: [{
+        shell_id: "sh_open",
+        session_id: "session-2",
+        command: "bun test --watch",
+        agent: "tester",
+        started_at: "2026-01-01T10:08:00.000Z",
+      }],
+    });
+    expect(report).toContain("## Pending background jobs");
+    expect(report).toContain("Pending background jobs: 1.");
+    expect(report).toContain(
+      "- 2026-01-01T10:08:00.000Z [tester] bun test --watch (session session-2, shell sh_open)",
+    );
+  });
+
+  test("renders a pending lesson approvals summary with count and IDs", () => {
+    const empty = renderRunReport(input());
+    expect(empty).toContain("## Pending Lesson Approvals");
+    expect(empty).toContain("Pending approvals: 0.");
+
+    const report = renderRunReport({
+      ...input(),
+      pendingLessons: [
+        pendingLesson(2, "developer", "Use the Stack Profile test command before completing a task."),
+        pendingLesson(5, "*", "Record verification evidence beside each completed change."),
+      ],
+    });
+    expect(report).toContain("## Pending Lesson Approvals");
+    expect(report).toContain("Pending approvals: 2 (IDs: 2, 5).");
+    expect(report).toContain("- #2 [developer] Use the Stack Profile test command before completing a task.");
+    expect(report).toContain("- #5 [*] Record verification evidence beside each completed change.");
+    expect(report.indexOf("## Pending Lesson Approvals")).toBeGreaterThan(report.indexOf("## Notes"));
+  });
+
+  test("renders step budgets with sources, observed steps, and 80% warnings", () => {
+    const devMessages: MessageRow[] = Array.from({ length: 8 }, (_, index) => ({
+      id: `dev-msg-${index}`,
+      session_id: "session-dev",
+      run_id: run.id,
+      agent: "developer",
+      model: "provider/model",
+      tokens_in: 1,
+      tokens_out: 1,
+      cost: 0.001,
+      at: "2026-01-01T10:03:00.000Z",
+    }));
+    const report = renderRunReport({
+      ...input(),
+      messages: devMessages,
+      sessions: [
+        {
+          id: "session-dev",
+          parent_id: "session-1",
+          run_id: run.id,
+          agent: "developer",
+          started_at: "2026-01-01T10:03:00.000Z",
+          ended_at: null,
+        },
+      ],
+      stepBudgets: [
+        { role: "team-lead", stepsSource: "unlimited" },
+        { role: "developer", steps: 10, stepsSource: "config" },
+        { role: "adversary", steps: 80, stepsSource: "default" },
+      ],
+    });
+
+    expect(report).toContain("## Step budgets");
+    expect(report).toContain("| team-lead | unlimited | unlimited | 0 | no |");
+    expect(report).toContain("| developer | 10 | config | 8/10 | yes |");
+    expect(report).toContain("| adversary | 80 | default | 0/80 | no |");
+    expect(report).toContain("Warnings:");
+    expect(report).toContain(
+      "developer has used 8/10 steps (80% of configured budget; warning threshold 80%).",
+    );
+    expect(report).toContain("team_loop");
+    expect(report).toContain("models.params.<role>.maxSteps");
+  });
+
+  test("omits report warnings below the threshold and falls back to default role budgets", () => {
+    const report = renderRunReport({ ...input(), messages: [], sessions: [] });
+    expect(report).toContain("## Step budgets");
+    expect(report).toContain("| developer | 100 | default | 0/100 | no |");
+    expect(report).toContain("| adversary | 80 | default | 0/80 | no |");
+    expect(report).not.toContain("Warnings:");
+  });
+
   test("writes report.md under the run directory", () => {
     const rootDir = mkdtempSync(path.join(os.tmpdir(), "delivery-team-report-"));
     directories.push(rootDir);
@@ -287,5 +396,6 @@ describe("run report", () => {
     expect(report).toContain("_No messages recorded.");
     expect(report).toContain("_No sessions recorded._");
     expect(report).toContain("_No gate denials._");
+    expect(report).toContain("Pending approvals: 0.");
   });
 });
